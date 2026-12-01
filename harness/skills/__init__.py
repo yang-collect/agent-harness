@@ -1,4 +1,4 @@
-"""Discover local Skills and load their instructions and resources on demand."""
+"""发现本地 Skill，并按需加载其说明和资源。"""
 
 from .registry import SkillError, SkillMetadata, SkillRegistry
 

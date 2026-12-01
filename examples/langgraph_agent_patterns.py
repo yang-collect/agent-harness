@@ -1,4 +1,4 @@
-"""Run six LangGraph coordination patterns with deterministic demo roles."""
+"""用确定性的演示角色运行六种 LangGraph 协作模式。"""
 
 import argparse
 from operator import or_
@@ -9,6 +9,10 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send
 
 
+# ---------------------------------------------------------------------------
+# 模式 1：顺序流水线（Pipeline）—— writer 产出草稿，reviewer 审查并给出反馈；
+# 条件边在「评审通过」或「达到修改次数上限」时终止，避免无限改稿循环。
+# ---------------------------------------------------------------------------
 class PipelineState(TypedDict, total=False):
     brief: str
     draft: str
@@ -20,6 +24,7 @@ class PipelineState(TypedDict, total=False):
 
 def build_pipeline():
     def writer(state: PipelineState):
+        # 首轮依据 brief 产出草稿，之后按 reviewer 的反馈增量修订。
         draft = state.get("draft")
         if draft is None:
             return {"draft": f"{state['brief']}。先进行小流量发布。", "revisions": 0}
@@ -36,6 +41,7 @@ def build_pipeline():
         }
 
     def after_review(state: PipelineState) -> Literal["writer", "__end__"]:
+        # 通过评审或修改次数用尽即结束，这是流水线的终止条件。
         if state["approved"] or state["revisions"] >= state["max_revisions"]:
             return END
         return "writer"
@@ -49,6 +55,7 @@ def build_pipeline():
     return graph.compile()
 
 
+# 三个维度的固定分析结论，供并行与层级示例复用。
 ANALYSIS = {
     "api": "请求可显式指定 Prompt 版本。",
     "storage": "按 Prompt 版本隔离缓存。",
@@ -56,9 +63,15 @@ ANALYSIS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# 模式 2：并行分发（Map-Reduce）—— dispatch 用 Send 把每个主题派发给独立的
+# analyst 节点并行执行；findings 声明 or_（按 | 合并）作为 reducer，
+# 使各并行分支能同时写入同一字段，最后由 synthesize 汇总。
+# ---------------------------------------------------------------------------
 class ParallelState(TypedDict, total=False):
     brief: str
     topics: list[str]
+    # or_ 表示用 | 合并 dict：并行分支各自返回一部分，LangGraph 负责合并。
     findings: Annotated[dict[str, str], or_]
     summary: str
 
@@ -71,6 +84,7 @@ class AnalysisTask(TypedDict):
 
 def build_parallel():
     def dispatch(state: ParallelState):
+        # Send 为每个主题单独发起一次 analyst 执行；主题为空时退化为直接汇总。
         return [
             Send(
                 "analyst",
@@ -100,6 +114,11 @@ def build_parallel():
     return graph.compile()
 
 
+# ---------------------------------------------------------------------------
+# 模式 3：主管路由（Supervisor）—— supervisor 作为中枢，依据当前状态用
+# Command(goto=...) 决定下一个节点；delegations 计数配合 max_delegations
+# 上限，保证多角色协作时始终能收敛。
+# ---------------------------------------------------------------------------
 class SupervisorState(TypedDict, total=False):
     brief: str
     needs_review: bool
@@ -122,6 +141,7 @@ def build_supervisor():
         else:
             return Command(update={"status": "complete"}, goto=END)
         if state.get("delegations", 0) >= state["max_delegations"]:
+            # 委派次数达到上限：即使流程未走完也结束，状态标记为 partial。
             return Command(update={"status": "partial"}, goto=END)
         return Command(goto=action)
 
@@ -147,12 +167,17 @@ def build_supervisor():
     return graph.compile()
 
 
+# ---------------------------------------------------------------------------
+# 模式 4：层级团队（Hierarchy）—— 每个领域编译成一个子图，子图用独立的
+# input/output schema 只向父图暴露 assignments 与 reports；父图把两个子图
+# 作为节点并行执行，用扇入边等待两支团队都完成后汇总。
+# ---------------------------------------------------------------------------
 class DomainInput(TypedDict):
     assignments: dict[str, str]
 
 
 class DomainOutput(TypedDict):
-    # Share the completed report with the parent. Keep working fields in the subgraph.
+    # 只把完成的报告暴露给父图，工作过程中的中间字段留在子图内部。
     reports: Annotated[dict[str, str], or_]
 
 
@@ -206,17 +231,24 @@ def build_hierarchy():
 
     graph = StateGraph(HierarchyState)
     graph.add_node("chief_assign", chief_assign)
+    # 编译后的子图可以直接作为节点嵌入父图。
     graph.add_node("api_team", build_domain_team("api"))
     graph.add_node("storage_team", build_domain_team("storage"))
     graph.add_node("chief_integrate", chief_integrate)
     graph.add_edge(START, "chief_assign")
     graph.add_edge("chief_assign", "api_team")
     graph.add_edge("chief_assign", "storage_team")
+    # 列表形式的扇入边：两支团队全部完成后才进入汇总节点。
     graph.add_edge(["api_team", "storage_team"], "chief_integrate")
     graph.add_edge("chief_integrate", END)
     return graph.compile()
 
 
+# ---------------------------------------------------------------------------
+# 模式 5：对等协作（Peer-to-Peer）—— api 与 storage 两个对等节点通过共享的
+# 消息列表协商缓存方案：storage 不断反提案，api 逐条确认；route_message 依据
+# 最后一条消息决定下一个发言者，达成一致或消息数达到上限后由 finish 定论。
+# ---------------------------------------------------------------------------
 type PeerName = Literal["api", "storage"]
 
 
@@ -268,6 +300,7 @@ def build_peer_collaboration():
         return {"messages": [*messages, message]}
 
     def route_message(state: PeerState) -> Literal["api", "storage", "finish"]:
+        # 路由同时挂在 START 与两个对等节点之后，作为所有轮次的统一调度点。
         messages = state["messages"]
         if len(messages) >= state["max_messages"]:
             return "finish"
@@ -312,6 +345,11 @@ PROPOSALS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# 模式 6：辩论评审（Debate）—— 每个候选方案由一名 advocate 并行陈述，
+# 再由其余方案的 advocate 交叉质疑；judge 只在恰好一个方案满足全部评审
+# 标准时裁定胜出，否则宣布待决。
+# ---------------------------------------------------------------------------
 class DebateState(TypedDict, total=False):
     question: str
     criteria: list[str]
@@ -350,6 +388,7 @@ def build_debate():
         return {"proposals": {task["option"]: PROPOSALS[task["option"]]}}
 
     def publish_proposals(state: DebateState):
+        # 对每个方案派发其余所有方案作为质疑者，形成两两交叉的辩论矩阵。
         return [
             Send(
                 "critic",
@@ -366,6 +405,8 @@ def build_debate():
         return {"objections": {key: objection}}
 
     def judge(state: DebateState):
+        # criteria 是 proposals.criteria_met 的子集才算合格；
+        # 必须恰好有一个合格方案，避免多个候选或零个候选时的模糊结论。
         eligible = [
             option
             for option, proposal in state["proposals"].items()
@@ -392,7 +433,7 @@ def build_debate():
 
     graph = StateGraph(DebateState)
     graph.add_node("advocate", advocate, input_schema=AdvocateInput)
-    # This node runs after the proposal reducer has merged the parallel outputs.
+    # publish 是屏障节点：等 proposals reducer 合并完所有并行输出后再分发质疑。
     graph.add_node("publish", lambda _: {})
     graph.add_node("critic", critic, input_schema=CritiqueInput)
     graph.add_node("judge", judge)

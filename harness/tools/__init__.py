@@ -1,4 +1,4 @@
-"""Built-in LangChain tools available to Harness Agents."""
+"""可供 Harness Agent 使用的内置 LangChain 工具。"""
 
 from .calculator import calculate
 from .current_time import current_time

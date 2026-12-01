@@ -1,4 +1,4 @@
-"""Discover local Skills and load their instructions and resources on demand."""
+"""发现本地 Skill，并按需加载其说明和资源。"""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -9,11 +9,13 @@ import yaml
 
 
 class SkillError(ValueError):
-    """A Skill could not be discovered or read."""
+    """无法发现或读取 Skill。"""
 
 
 @dataclass(frozen=True, slots=True)
 class SkillMetadata:
+    """Skill 的名称与描述元数据。"""
+
     name: str
     description: str
 
@@ -25,7 +27,7 @@ class _Skill:
 
 
 class SkillRegistry:
-    """A snapshot of Skill metadata from an ordered sequence of directories."""
+    """从一组有序目录扫描得到的 Skill 元数据快照。"""
 
     def __init__(self, directories: str | Path | Iterable[str | Path]) -> None:
         if isinstance(directories, (str, Path)):
@@ -37,12 +39,12 @@ class SkillRegistry:
                 self._skills.setdefault(skill.metadata.name, skill)
 
     def list_skills(self) -> tuple[SkillMetadata, ...]:
-        """Return the names and descriptions in discovery order."""
+        """按发现顺序返回各 Skill 的名称和描述。"""
         return tuple(skill.metadata for skill in self._skills.values())
 
     @classmethod
     def merge(cls, *registries: "SkillRegistry") -> "SkillRegistry":
-        """Combine catalogs, keeping the first registration for each name."""
+        """合并多个目录，同名 Skill 保留最先注册的那个。"""
         registry = cls(())
         for source in registries:
             for name, skill in source._skills.items():
@@ -50,7 +52,7 @@ class SkillRegistry:
         return registry
 
     def load_skill(self, name: str) -> str:
-        """Read the Markdown instructions for a registered Skill."""
+        """读取已注册 Skill 的 Markdown 说明。"""
         path = _resolve_file(self._get(name).directory, "SKILL.md")
         try:
             with path.open("rb") as stream:
@@ -62,7 +64,7 @@ class SkillRegistry:
             ) from error
 
     def read_resource(self, name: str, relative_path: str) -> str:
-        """Read a UTF-8 file inside the registered Skill's directory."""
+        """读取已注册 Skill 目录内的 UTF-8 文件。"""
         path = _resolve_file(self._get(name).directory, relative_path)
         try:
             return path.read_text(encoding="utf-8")
@@ -77,6 +79,7 @@ class SkillRegistry:
 
 
 def _discover(root: Path) -> Iterable[_Skill]:
+    """root 本身含 SKILL.md 时直接产出，否则扫描其子目录。"""
     try:
         root = root.resolve(strict=True)
         if not root.is_dir():
@@ -95,10 +98,12 @@ def _discover(root: Path) -> Iterable[_Skill]:
 
 def _has_skill_file(directory: Path) -> bool:
     path = directory / "SKILL.md"
+    # 悬空符号链接下 exists() 返回 False，因此还需检查 is_symlink()。
     return path.exists() or path.is_symlink()
 
 
 def _index_skill(directory: Path) -> _Skill:
+    """解析 SKILL.md 的 YAML 元数据并构建索引条目。"""
     path = _resolve_file(directory, "SKILL.md")
     try:
         # 建立索引时只解码 YAML 头部，正文等到加载 Skill 时再读取。
@@ -120,6 +125,8 @@ def _index_skill(directory: Path) -> _Skill:
 
 
 def _read_front_matter(stream: BinaryIO, path: Path) -> bytes:
+    """读取 YAML 头部并返回其字节内容；结束时流的读取位置位于正文开头。"""
+    # 兼容以 UTF-8 BOM 开头的文件。
     first_line = stream.readline().removeprefix(b"\xef\xbb\xbf")
     if first_line.rstrip(b" \t\r\n") != b"---":
         raise SkillError(f"{path}: missing opening YAML front matter delimiter")
@@ -133,6 +140,7 @@ def _read_front_matter(stream: BinaryIO, path: Path) -> bytes:
 
 
 def _resolve_file(directory: Path, relative_path: str) -> Path:
+    """解析 Skill 目录内的相对路径，并确保结果不会越出目录边界。"""
     relative = Path(relative_path)
     if relative.is_absolute() or ".." in relative.parts:
         raise SkillError(

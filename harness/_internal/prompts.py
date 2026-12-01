@@ -1,9 +1,10 @@
-"""System prompt composition for Agent middleware."""
+"""供 Agent 中间件拼装系统提示词的工具。"""
 
 from langchain.messages import SystemMessage
 
 
 def append_system_prompt(message: SystemMessage | None, addition: str) -> SystemMessage:
+    """把追加内容并入系统提示词并返回新消息;message 为 None 时新建。"""
     if message is None:
         return SystemMessage(content=addition)
 

@@ -1,1 +1,1 @@
-"""Integrations with external services."""
+"""与外部服务的集成。"""

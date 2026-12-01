@@ -1,3 +1,4 @@
+// Harness 工作台前端逻辑：会话管理、SSE 流式渲染与待办事项（审批/澄清）交互。
 const byId = (id) => document.getElementById(id);
 const conversation = byId('conversation');
 const composer = byId('composer');
@@ -30,6 +31,7 @@ function icon(name) {
 }
 
 async function request(path, body) {
+  // 统一的 fetch 封装：非 2xx 响应优先取后端返回的 detail 作为错误信息。
   const response = await fetch(`/api${path}`, body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
@@ -73,6 +75,8 @@ function renderSessions() {
 }
 
 function renderControls() {
+  // 依据「本地正在执行」「会话执行中」「有待办」「可重试」四种状态，
+  // 同步刷新输入框、按钮与状态提示的可用性。
   const running = busy || current?.busy;
   const waiting = Boolean(current?.pending.length);
   const retry = Boolean(current?.can_retry);
@@ -111,6 +115,7 @@ function approvalButton(text, className, decision, id) {
 
 function renderPending(items) {
   if (items.some((item) => item.type === 'unsupported')) {
+    // 未知的中断类型无法构造回答，直接提示不可处理。
     conversation.append(element('p', 'pending-item', '当前中断类型无法在工作台处理。'));
     return;
   }
@@ -120,6 +125,7 @@ function renderPending(items) {
   for (const item of items) {
     const field = element('div', 'pending-item');
     if (item.type === 'clarification') {
+      // 澄清类待办渲染为文本输入框；工具审批渲染为按钮或单选组。
       const question = element('label', '', item.question);
       const answer = element('input');
       answer.type = 'text';
@@ -152,6 +158,8 @@ function renderPending(items) {
     form.append(field);
   }
   if (!singleApproval) {
+    // 多项待办（澄清或多项审批）通过表单一次性提交全部回答；
+    // 单条工具审批则由 approvalButton 直接发起 run，无需表单。
     const button = element('button', 'primary-button', items.length === 1 ? '提交回答' : '提交并继续');
     button.type = 'submit';
     form.append(button);
@@ -177,6 +185,7 @@ function renderPending(items) {
 
 function renderTools(state) {
   const tools = state.messages.filter((item) => item.role === 'tool');
+  // 尚未审批的工具调用没有对应消息，用假想的 pending 条目占位展示。
   for (const item of state.pending.filter((item) => item.type === 'tool_approval')) {
     tools.push({ name: item.name, status: 'pending', text: JSON.stringify(item.args, null, 2) });
   }
@@ -198,6 +207,7 @@ function applyState(state) {
   const index = sessions.findIndex((item) => item.id === state.id);
   if (index === -1) sessions.unshift(summary);
   else sessions[index] = summary;
+  // 记住当前会话 ID 以便下次打开页面时恢复；localStorage 可能被禁用，失败可忽略。
   try { localStorage.setItem('harness-session', state.id); } catch {}
 
   conversation.replaceChildren();
@@ -212,9 +222,11 @@ function applyState(state) {
   renderControls();
   scrollToEnd();
   if (state.busy) {
+    // 会话仍在执行时每 800ms 轮询一次，直到拿到 busy=false 的最终快照。
     refreshTimer = setTimeout(async () => {
       try {
         const updated = await api(`/sessions/${state.id}`);
+        // 用户已切走会话或本地正在执行时，丢弃过期的轮询结果。
         if (!busy && current?.id === state.id) applyState(updated);
       } catch (error) {
         if (!busy && current?.id === state.id) notice(error.message);
@@ -230,6 +242,7 @@ async function changeSession(id) {
   renderControls();
   notice();
   try {
+    // id 为空时创建新会话，否则加载已有会话的完整状态。
     const session = id ? { id } : await api('/sessions', {});
     applyState(await api(`/sessions/${session.id}`));
     setConnection(true);
@@ -242,6 +255,8 @@ async function changeSession(id) {
 }
 
 async function readEvents(response, onEvent) {
+  // 解析 SSE 流：按空行分帧，event 行去掉「event: 」前缀、
+  // data 行去掉「data: 」前缀后按 JSON 解析，逐帧回调 onEvent。
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '';
   try {
@@ -271,6 +286,7 @@ async function run(body) {
   let gotState = false;
   try {
     if (!id) {
+      // 首次发送时先创建会话并加载其初始状态。
       ({ id } = await api('/sessions', {}));
       applyState(await api(`/sessions/${id}`));
     }
@@ -286,7 +302,9 @@ async function run(body) {
     const drafts = new Map();
     await readEvents(response, (event, data) => {
       if (event === 'delta') {
+        // 仅当用户停留在接近底部（64px 内）时才自动滚动，避免打断手动翻阅历史。
         const following = scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 64;
+        // 同一条 AI 消息的增量按 id 聚合到同一个 DOM 节点，避免产生碎片元素。
         if (!drafts.has(data.id)) drafts.set(data.id, appendMessage('assistant', ''));
         drafts.get(data.id).append(data.text);
         if (following) scrollToEnd();
@@ -295,6 +313,7 @@ async function run(body) {
         applyState(data);
       } else if (event === 'error') notice(data.message);
     });
+    // 流意外断开且未收到 state 事件时抛错，由下面的 catch 分支重新拉取会话状态。
     if (!gotState) throw new Error('事件流已断开，正在读取会话状态。');
     setConnection(true);
   } catch (error) {
@@ -313,6 +332,7 @@ async function run(body) {
 }
 
 function setPanel(name) {
+  // 同一时间只打开一个面板；name 与当前已打开面板相同则视为关闭操作。
   let opened = false;
   for (const button of panels) {
     const panel = byId(button.dataset.panel);
@@ -328,6 +348,7 @@ for (const button of panels) button.addEventListener('click', () => setPanel(but
 scrim.addEventListener('click', () => setPanel());
 document.addEventListener('keydown', (event) => { if (event.key === 'Escape') setPanel(); });
 window.addEventListener('resize', () => {
+  // 窗口在桌面/移动布局间切换时，触发按钮已不可见的面板会失去出入口，直接关闭。
   if (panels.some((button) => button.getAttribute('aria-expanded') === 'true' && !button.getClientRects().length)) setPanel();
 });
 
@@ -339,6 +360,7 @@ byId('retry').addEventListener('click', () => run({ retry: true }));
 for (const prompt of prompts) prompt.addEventListener('click', () => run({ message: prompt.dataset.message }));
 message.addEventListener('input', renderControls);
 message.addEventListener('keydown', (event) => {
+  // Enter 直接发送、Shift+Enter 换行；isComposing 与 keyCode 229 排除输入法组合中的回车。
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     if (!byId('send').disabled) composer.requestSubmit();
@@ -349,11 +371,13 @@ composer.addEventListener('submit', (event) => {
   if (message.value.trim()) run({ message: message.value.trim() });
 });
 
+// 页面初始化：并行拉取运行模式与会话列表，恢复上次使用的会话。
 try {
   const [info, history] = await Promise.all([api('/info'), api('/sessions')]);
   byId('mode').textContent = info.mode === 'demo' ? '离线演示' : '已配置模型';
   sessions = history;
   let saved;
+  // 读取上次记录的会话 ID，localStorage 不可用时忽略。
   try { saved = localStorage.getItem('harness-session'); } catch {}
   const initial = sessions.find((item) => item.id === saved) || sessions[0];
   if (initial) await changeSession(initial.id);

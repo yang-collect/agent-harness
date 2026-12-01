@@ -1,4 +1,4 @@
-"""Require a human decision before selected Agent tools run."""
+"""在指定的 Agent 工具执行之前,要求人工做出决策。"""
 
 from collections.abc import Iterable
 
@@ -6,7 +6,7 @@ from langchain.agents.middleware import HumanInTheLoopMiddleware
 
 
 class ToolApprovalMiddleware(HumanInTheLoopMiddleware):
-    """Pause per tool call and accept only approve or reject decisions."""
+    """对每次工具调用单独暂停,只接受 approve 或 reject 两种决定。"""
 
     def __init__(self, tool_names: Iterable[str]) -> None:
         super().__init__(
@@ -14,5 +14,6 @@ class ToolApprovalMiddleware(HumanInTheLoopMiddleware):
                 name: {"allowed_decisions": ["approve", "reject"]}
                 for name in tool_names
             },
+            # per_call:每个工具调用单独触发一次人工确认,而不是整批一起确认。
             interrupt_mode="per_call",
         )

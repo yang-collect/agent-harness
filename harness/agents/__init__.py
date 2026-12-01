@@ -1,1 +1,1 @@
-"""Specialist Agents that a parent Agent can delegate focused tasks to."""
+"""供父 Agent 委派专项任务的专家 Agent。"""

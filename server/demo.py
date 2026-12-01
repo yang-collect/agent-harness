@@ -1,4 +1,4 @@
-"""A deterministic model adapter for trying the workspace offline."""
+"""离线体验工作台时使用的确定性模型适配器。"""
 
 import json
 import re
@@ -17,11 +17,14 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 
 
 class DemoModel(BaseChatModel):
+    """以固定规则应答的演示模型，不依赖任何外部服务。"""
+
     @property
     def _llm_type(self) -> str:
         return "harness-demo"
 
     def bind_tools(self, tools, **kwargs):
+        # 兼容图的 bind_tools 调用：演示模型不真正解析工具定义，仅透传绑定参数。
         return self.bind(tools=tools, **kwargs)
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
@@ -32,6 +35,7 @@ class DemoModel(BaseChatModel):
     ) -> Iterator[ChatGenerationChunk]:
         reply = self._reply(messages)
         if reply.tool_calls:
+            # 工具调用一次性整块下发（不含文本）；纯文本按 8 字符切片，模拟逐段流式输出。
             for index, call in enumerate(reply.tool_calls):
                 yield ChatGenerationChunk(
                     message=AIMessageChunk(
@@ -55,6 +59,7 @@ class DemoModel(BaseChatModel):
     @staticmethod
     def _reply(messages: Sequence[BaseMessage]) -> AIMessage:
         last = messages[-1]
+        # 工具结果返回后，用固定话术把结果总结给用户。
         if isinstance(last, ToolMessage):
             if last.status == "error":
                 return AIMessage(content="这次工具调用未完成。你可以调整输入后再试。")
@@ -71,6 +76,8 @@ class DemoModel(BaseChatModel):
                     )
 
         message = last.text.strip()
+        # 依据用户文本的固定模式，解析出四类工具调用之一；
+        # 无法识别任何模式时直接返回兜底说明文本。
         expression = re.fullmatch(r"(?:请)?计算\s*([\d.()+*/%\s-]+)[。？?]?", message)
         if expression:
             name, args = "calculate", {"expression": expression[1].strip()}

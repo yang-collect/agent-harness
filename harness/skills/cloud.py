@@ -1,4 +1,4 @@
-"""Synchronize cloud Skill changes into per-user local Skill directories."""
+"""将云端 Skill 的变更同步到每个用户本地的 Skill 目录。"""
 
 import json
 import re
@@ -28,16 +28,16 @@ CREATE TABLE IF NOT EXISTS current_snapshot (
 
 
 class SkillSyncError(SkillError):
-    """The cloud change batch could not be fetched or applied."""
+    """无法获取或应用云端变更批次。"""
 
 
 class _RevisionMismatch(SkillSyncError):
-    pass
+    """批次的基准版本与本地当前版本不一致。"""
 
 
 @dataclass(frozen=True, slots=True)
 class SkillChange:
-    """A complete SKILL.md replacement or a deletion for a stable cloud ID."""
+    """对某个稳定云端 ID 的 SKILL.md 做全量替换；markdown 为 None 时表示删除。"""
 
     skill_id: str
     markdown: str | None
@@ -45,7 +45,7 @@ class SkillChange:
 
 @dataclass(frozen=True, slots=True)
 class SkillChanges:
-    """An incremental change batch for one user."""
+    """单个用户的增量变更批次。"""
 
     base_revision: int
     revision: int
@@ -53,7 +53,7 @@ class SkillChanges:
 
 
 class CloudSkillsClient:
-    """Pull or accept changes and load an immutable registry for each Agent run."""
+    """拉取或接收变更，并在每次 Agent 运行时加载不可变的注册表。"""
 
     def __init__(
         self,
@@ -80,7 +80,7 @@ class CloudSkillsClient:
         self._timeout = timeout
 
     def sync(self, user_id: str) -> int:
-        """Fetch changes since the cached revision and return the active revision."""
+        """获取缓存版本之后的增量变更，并返回当前生效的版本号。"""
         root = self._user_directory(user_id)
         revision, _ = self._cached_snapshot(root)
         try:
@@ -93,7 +93,7 @@ class CloudSkillsClient:
             return self.apply_changes(user_id, self._fetch(user_id, current))
 
     def apply_changes(self, user_id: str, batch: SkillChanges) -> int:
-        """Apply a pushed batch as a unit. Previously opened registries remain valid."""
+        """将推送来的批次作为一个整体应用；此前打开的注册表仍然有效。"""
         root = self._user_directory(user_id)
         _validate_changes(batch)
         snapshot = None
@@ -121,6 +121,7 @@ class CloudSkillsClient:
                     shutil.copytree(previous, snapshot, dirs_exist_ok=True)
                 _write_changes(snapshot, batch.changes)
                 registry = SkillRegistry(snapshot)
+                # 数量不一致说明 YAML 元数据中存在重名 Skill，按名称加载会产生歧义。
                 if len(registry.list_skills()) != len(list(snapshot.iterdir())):
                     raise SkillSyncError(
                         "Multiple cloud Skills have the same name in their YAML metadata"
@@ -144,7 +145,7 @@ class CloudSkillsClient:
                 shutil.rmtree(snapshot, ignore_errors=True)
 
     def registry(self, user_id: str) -> SkillRegistry:
-        """Open the user's current local snapshot, including when offline."""
+        """打开用户当前的本地快照，离线时同样可用。"""
         _, directory = self._cached_snapshot(self._user_directory(user_id))
         return SkillRegistry(directory if directory is not None else ())
 
@@ -177,6 +178,7 @@ class CloudSkillsClient:
             f"{self._base_url}/v1/skills/changes?{query}", headers=headers
         )
         try:
+            # 禁止跟随重定向，避免变更请求被悄悄转发到别处。
             with build_opener(NoRedirects).open(
                 request, timeout=self._timeout
             ) as response:
@@ -198,6 +200,7 @@ class CloudSkillsClient:
 
 
 def _snapshot(connection: sqlite3.Connection, root: Path) -> tuple[int, Path | None]:
+    """读取当前快照的版本号和目录；尚无快照时返回 (0, None)。"""
     row = connection.execute(
         "SELECT revision, directory FROM current_snapshot WHERE id = 1"
     ).fetchone()
@@ -208,9 +211,11 @@ def _snapshot(connection: sqlite3.Connection, root: Path) -> tuple[int, Path | N
 
 
 def _validate_changes(batch: SkillChanges) -> None:
+    """校验变更批次的版本号以及每条变更的合法性。"""
     if (
         type(batch.base_revision) is not int
         or type(batch.revision) is not int
+        # 版本号必须落在 SQLite 有符号整数范围内；同版本批次不允许携带变更。
         or not 0 <= batch.base_revision <= batch.revision <= 2**63 - 1
         or (batch.base_revision == batch.revision and batch.changes)
     ):
@@ -231,6 +236,7 @@ def _validate_changes(batch: SkillChanges) -> None:
 
 
 def _write_changes(snapshot: Path, changes: tuple[SkillChange, ...]) -> None:
+    """把变更写入快照目录；markdown 为 None 时删除对应的 Skill 目录。"""
     for change in changes:
         directory = snapshot / f"skill-{change.skill_id}"
         if change.markdown is not None:

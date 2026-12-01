@@ -1,4 +1,4 @@
-"""Load and validate the YAML settings for a Harness and its Agents."""
+"""加载并校验 Harness 及其 Agent 的 YAML 配置。"""
 
 from pathlib import Path
 from string import Formatter
@@ -44,10 +44,11 @@ type PositiveFloat = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
 class ConfigError(ValueError):
-    """A YAML setting or reference could not be resolved."""
+    """YAML 配置项或引用无法解析时抛出。"""
 
 
 class _Settings(BaseModel):
+    # 禁止未知字段并开启严格类型,让拼写错误和类型不符在加载期就暴露。
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
@@ -73,6 +74,7 @@ class ModelConfig(_Settings):
 
     @model_validator(mode="after")
     def validate_connection(self) -> Self:
+        # 借用 LLMConfig 的构造校验,让非法的连接组合在配置加载期就失败。
         self.to_llm_config()
         return self
 
@@ -92,6 +94,7 @@ class NacosEndpointConfig(_Settings):
                 "enabled endpoints require base_url, username and password_env"
             )
         if self.base_url is not None:
+            # 凭据通过 username 与 password_env 单独提供,拒绝嵌在 URL 里的形式。
             url = urlsplit(self.base_url)
             if (
                 url.scheme not in {"http", "https"}
@@ -117,7 +120,7 @@ class _SubagentConfig(_Settings):
 
 
 class GlobalConfig(_Settings):
-    """Model aliases, Nacos endpoints and named Subagent config files."""
+    """模型别名、Nacos 端点以及按名称引用的 Subagent 配置文件。"""
 
     models: dict[Name, ModelConfig] = Field(default_factory=dict)
     cloud: _CloudConfig = Field(default_factory=_CloudConfig)
@@ -164,6 +167,8 @@ class _SummaryConfig(_Settings):
     @classmethod
     def validate_prompt(cls, prompt: str | None) -> str | None:
         if prompt is not None:
+            # 摘要提示词渲染时只会注入 messages 一个变量,
+            # 因此占位符必须存在且恰好只有 {messages}。
             fields = [
                 (name, spec, conversion)
                 for _, name, spec, conversion in Formatter().parse(prompt)
@@ -181,6 +186,7 @@ class _SummaryConfig(_Settings):
             self.trigger.unit == self.keep.unit
             and self.keep.value >= self.trigger.value
         ):
+            # keep >= trigger 会导致摘要刚完成就再次触发,陷入循环。
             raise ValueError(
                 "keep must be smaller than trigger when both use the same unit"
             )
@@ -239,6 +245,8 @@ class AgentConfig(_Settings):
 
 
 class _ConfigLoader(yaml.SafeLoader):
+    # YAML 默认允许非字符串键,且会静默用后值覆盖重复键;
+    # 这里改为显式报错,避免配置项被悄悄吞掉。
     def construct_mapping(self, node: MappingNode, deep: bool = False) -> dict:
         keys = set()
         for key_node, _ in node.value:
@@ -258,6 +266,7 @@ class _ConfigLoader(yaml.SafeLoader):
 
 
 def _load_config[Settings: _Settings](path: Path, schema: type[Settings]) -> Settings:
+    # 读取与解析阶段的各类错误统一收敛为 ConfigError,并尽量保留行号定位。
     try:
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=_ConfigLoader)
     except ConfigError as error:
@@ -273,6 +282,7 @@ def _load_config[Settings: _Settings](path: Path, schema: type[Settings]) -> Set
     try:
         return schema.model_validate(data)
     except ValidationError as error:
+        # 把 pydantic 的错误列表压缩成"字段:原因"的形式,一次呈现全部问题。
         problems = []
         for issue in error.errors(
             include_input=False, include_url=False, include_context=False
@@ -283,10 +293,10 @@ def _load_config[Settings: _Settings](path: Path, schema: type[Settings]) -> Set
 
 
 def load_global_config(path: str | Path) -> GlobalConfig:
-    """Read one global YAML file without connecting to external services."""
+    """读取单个全局 YAML 文件,不会连接任何外部服务。"""
     return _load_config(Path(path), GlobalConfig)
 
 
 def load_agent_config(path: str | Path) -> AgentConfig:
-    """Read one Agent YAML file without building its Agent."""
+    """读取单个 Agent 的 YAML 文件,但不会构建对应的 Agent。"""
     return _load_config(Path(path), AgentConfig)

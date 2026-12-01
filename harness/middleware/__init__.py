@@ -1,4 +1,4 @@
-"""Agent middleware for conversation and tool execution."""
+"""面向对话与工具执行的 Agent 中间件集合。"""
 
 from langchain.agents.middleware import SummarizationMiddleware, TodoListMiddleware
 

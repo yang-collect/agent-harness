@@ -1,4 +1,4 @@
-"""Record reported token usage for a LangChain Agent invocation."""
+"""记录一次 LangChain Agent 调用上报的 token 用量。"""
 
 from asyncio import CancelledError
 from copy import deepcopy
@@ -39,7 +39,7 @@ class _ModelCall:
 
 @dataclass(frozen=True, slots=True)
 class ModelTokenUsage(_ModelCall):
-    """Token usage and attribution for one observed model run."""
+    """单次模型运行的 token 用量及其归属信息。"""
 
     response_model: str | None
     outcome: _Outcome
@@ -49,7 +49,7 @@ class ModelTokenUsage(_ModelCall):
 
 @dataclass(frozen=True, slots=True)
 class TokenUsageReport:
-    """A snapshot of finalized model calls and their reported token totals."""
+    """已完结模型调用及其上报 token 总量的快照。"""
 
     calls: tuple[ModelTokenUsage, ...]
 
@@ -66,14 +66,15 @@ class TokenUsageReport:
 
     @property
     def missing_usage_calls(self) -> int:
+        # 缓存命中的重放调用本就不上报用量,不计入缺失。
         return sum(call.usage is None and not call.cache_hit for call in self.calls)
 
 
 class TokenUsageCallbackHandler(BaseCallbackHandler):
-    """Pass a fresh instance as a callback and use it to scope an invocation."""
+    """把新实例作为回调传入,并用它界定一次调用的范围。"""
 
-    # These handlers only manipulate local counters. Run inline in both sync
-    # and async callback managers so a completed call is recorded before return.
+    # 这些处理器只操作本地计数器;在同步与异步回调管理器中都内联执行,
+    # 确保调用完成时记录先于返回生效。
     run_inline = True
 
     def __init__(self) -> None:
@@ -92,7 +93,8 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
         error: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        # Some cancellation paths omit a terminal LangChain model callback.
+        # 某些取消路径不会触发 LangChain 的收尾模型回调,
+        # 这里兜底把未完结的调用标记为 cancelled 或 incomplete。
         outcome = (
             "cancelled"
             if isinstance(error, (CancelledError, GeneratorExit))
@@ -130,7 +132,7 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
     ) -> None:
         scope = _name((metadata or {}).get(SUBAGENT_RUN_METADATA_KEY))
         with self._lock:
-            # A delegated Agent starts its own scope under the delegate tool.
+            # 被委托的 Agent 会在委托 Tool 的作用域下开启自己的作用域。
             if (
                 parent_run_id in self._tool_scopes
                 and self._tool_scopes[parent_run_id] == scope
@@ -209,12 +211,12 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
         self._finish(run_id, outcome, response)
 
     def report(self) -> TokenUsageReport:
-        """Return the usage observed so far, including after an invocation fails."""
+        """返回目前观测到的用量,调用失败之后同样可用。"""
         with self._lock:
             return TokenUsageReport(deepcopy(tuple(self._calls.values())))
 
     def get_call(self, run_id: UUID) -> ModelTokenUsage | None:
-        """Return a finalized call by its LangChain callback ID."""
+        """按 LangChain 回调 ID 返回已完结的调用记录。"""
         with self._lock:
             return deepcopy(self._calls.get(run_id))
 
@@ -230,6 +232,7 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
                 return
             usage, response_model, cache_hit = _response_usage(response, run_id)
             stream_usage = self._stream_usage.pop(run_id, None)
+            # 响应缺失用量元数据时,回退到流式回调累加出的用量。
             if usage is None and not cache_hit:
                 usage = stream_usage
             self._calls[run_id] = ModelTokenUsage(
@@ -276,9 +279,9 @@ def _response_usage(
             usage = message.usage_metadata
             if usage:
                 tokens = dict(usage)
-                # LangChain tags replayed messages with total_cost=0 and drops
-                # llm_output. An in-memory replay can tag the original object
-                # before its callback, so check the ID assigned to the cold run.
+            # LangChain 会给重放消息打上 total_cost=0 标记并丢弃 llm_output;
+            # 内存重放可能先于回调给原始对象打标,因此要核对冷启动运行
+            # 分配的消息 ID,以区分缓存命中与本次真实调用。
                 cache_marker = tokens.pop("total_cost", None) == 0
                 is_current_message = (message.id or "").startswith(
                     f"{LC_ID_PREFIX}-{run_id}"
@@ -289,7 +292,7 @@ def _response_usage(
                     and not is_current_message
                 ):
                     return None, response_model, True
-                # Provider totals may appear on more than one candidate.
+                # 用量统计可能出现在多个候选消息上。
                 if {"input_tokens", "output_tokens", "total_tokens"} <= tokens.keys():
                     return (
                         cast("UsageMetadata", deepcopy(tokens)),

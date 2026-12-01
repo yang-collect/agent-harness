@@ -1,4 +1,4 @@
-"""Read published Prompts and Skills from the Nacos AI Registry."""
+"""从 Nacos AI 注册表读取已发布的 Prompt 与 Skill。"""
 
 import io
 import json
@@ -21,17 +21,18 @@ from harness.skills import SkillError, SkillRegistry
 _LOGIN_PATH = "/v3/auth/user/login"
 _PROMPT_PATH = "/v3/client/ai/prompt"
 _SKILL_PATH = "/v3/client/ai/skills"
+# 响应与 Skill 包的大小、条目上限,用于防范异常或恶意的超大资源。
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _MAX_SKILL_BYTES = 50 * 1024 * 1024
 _MAX_SKILL_ENTRIES = 500
 
 
 class NacosError(RuntimeError):
-    """Nacos authentication or resource loading failed."""
+    """Nacos 认证或资源加载失败时抛出。"""
 
 
 class NacosClient:
-    """A read-only client for the Nacos HTTP API, including its configured context path."""
+    """Nacos HTTP API 的只读客户端,base_url 可包含服务端配置的上下文路径。"""
 
     def __init__(
         self,
@@ -62,7 +63,7 @@ class NacosClient:
     def load_prompt(
         self, prompt_key: str, *, version: str | None = None, label: str | None = None
     ) -> str:
-        """Read the published template with its variables intact. Defaults to latest."""
+        """读取已发布的模板并原样保留其中的变量;未指定版本或标签时取最新。"""
         selector = self._selector(version, label)
         response = self._request(
             _PROMPT_PATH,
@@ -82,13 +83,14 @@ class NacosClient:
     def open_skill_registry(
         self, *skill_names: str, version: str | None = None, label: str | None = None
     ) -> Iterator[SkillRegistry]:
-        """Download published packages and keep their files available until context exit."""
+        """下载已发布的 Skill 包,并在上下文退出前保持解压后的文件可用。"""
         selector = self._selector(version, label)
         names = tuple(dict.fromkeys(skill_names))
         if not names:
             yield SkillRegistry(())
             return
 
+        # 登录一次,后续各 Skill 的下载复用同一令牌。
         token = self._login()
         with TemporaryDirectory(prefix="harness-nacos-") as temporary:
             directories = []
@@ -103,6 +105,7 @@ class NacosClient:
                 registry = SkillRegistry(directories)
             except SkillError as error:
                 raise NacosError(f"Invalid Nacos Skill metadata: {error}") from error
+            # ZIP 内元数据声明的 Skill 名称与顺序必须和请求完全一致。
             if tuple(skill.name for skill in registry.list_skills()) != names:
                 raise NacosError(
                     "Nacos Skill ZIP metadata does not match the requested names"
@@ -110,6 +113,7 @@ class NacosClient:
             yield registry
 
     def _selector(self, version: str | None, label: str | None) -> dict[str, str]:
+        """构造带命名空间的查询参数;version 与 label 互斥。"""
         if version is not None and label is not None:
             raise ValueError("Choose either version or label for a Nacos resource")
         query = {"namespaceId": self._namespace_id}
@@ -120,10 +124,12 @@ class NacosClient:
         return query
 
     def _login(self) -> str:
+        """登录 Nacos 并返回访问令牌。"""
         response = self._request(
             _LOGIN_PATH, form={"username": self._username, "password": self._password}
         )
         token = _json_object(response, _LOGIN_PATH).get("accessToken")
+        # 令牌要放进 Authorization 头,因此必须是无空白字符的可打印 ASCII。
         if (
             not isinstance(token, str)
             or not token
@@ -144,6 +150,7 @@ class NacosClient:
         form: dict[str, str] | None = None,
         token: str | None = None,
     ) -> bytes:
+        """发起 HTTP 请求并返回响应字节,统一处理超时、HTTP 错误与大小上限。"""
         url = self._base_url + path
         if query is not None:
             url += "?" + urlencode(query)
@@ -158,9 +165,11 @@ class NacosClient:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         request = Request(url, data=data, headers=headers)
         try:
+            # 禁止跟随重定向,防止请求被静默转发到其他地址。
             with build_opener(NoRedirects).open(
                 request, timeout=self._timeout
             ) as response:
+                # 多读一个字节,用于判断响应是否超出大小上限。
                 payload = response.read(_MAX_RESPONSE_BYTES + 1)
         except HTTPError as error:
             error.close()
@@ -173,6 +182,7 @@ class NacosClient:
 
 
 def _json_object(response: bytes, path: str) -> dict[str, object]:
+    """把响应字节解析为 JSON 对象,失败时抛出 NacosError。"""
     try:
         payload = json.loads(response)
     except ValueError:
@@ -183,9 +193,11 @@ def _json_object(response: bytes, path: str) -> dict[str, object]:
 
 
 def _extract_skill(package: bytes, directory: Path, name: str) -> None:
+    """把 Skill ZIP 包安全地解压到目标目录,并做大小与路径安全校验。"""
     try:
         with ZipFile(io.BytesIO(package)) as archive:
             entries = archive.infolist()
+            # 先检查条目数与总解压体积,防范 ZIP 炸弹。
             if (
                 len(entries) > _MAX_SKILL_ENTRIES
                 or sum(entry.file_size for entry in entries) > _MAX_SKILL_BYTES
@@ -195,6 +207,7 @@ def _extract_skill(package: bytes, directory: Path, name: str) -> None:
             for entry in entries:
                 raw_path = entry.orig_filename
                 parts = PurePosixPath(raw_path).parts
+                # 顶层目录必须与 Skill 同名;拒绝 ".."、反斜杠、NUL、冒号与符号链接。
                 if (
                     not parts
                     or parts[0] != name
@@ -210,8 +223,10 @@ def _extract_skill(package: bytes, directory: Path, name: str) -> None:
                     target.mkdir(parents=True, exist_ok=True)
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
+                # 以 "xb" 独占创建,避免重名条目互相覆盖。
                 with archive.open(entry) as source, target.open("xb") as stream:
                     copyfileobj(source, stream)
+            # 缺少 SKILL.md 的包不构成合法 Skill。
             if not (directory / "SKILL.md").is_file():
                 raise NacosError(f"Nacos Skill ZIP is missing SKILL.md for {name!r}")
     except NacosError:

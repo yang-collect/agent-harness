@@ -1,4 +1,4 @@
-"""Enforce per-invocation call limits across a configured Agent's run tree."""
+"""对已配置 Agent 的整个运行树强制执行单次调用的次数上限。"""
 
 from collections.abc import Awaitable, Callable, Iterable
 from threading import Lock
@@ -18,7 +18,7 @@ __all__ = ["CallLimitExceededError"]
 
 
 class CallLimitExceededError(ModelError):
-    """A model call was blocked by the Agent's call budget."""
+    """模型调用被 Agent 的调用预算拦截时抛出。"""
 
     def __init__(self, dimension: str, limit: int) -> None:
         self.dimension = dimension
@@ -27,10 +27,10 @@ class CallLimitExceededError(ModelError):
 
 
 class CallBudget(BaseCallbackHandler):
-    """One invocation's budget, inherited by its LangChain callbacks."""
+    """单次调用的预算,由该调用的 LangChain 回调共享。"""
 
-    # Let the async manager await all model-start handlers as a group when
-    # a limit rejection raises. An inline failure skips later coroutines.
+    # 让异步回调管理器在限额拒绝抛出时整体 await 所有模型启动处理器;
+    # 若内联执行,某个协程失败会导致后续协程被跳过。
     run_inline = False
     raise_error = True
     ignore_chain = True
@@ -55,6 +55,8 @@ class CallBudget(BaseCallbackHandler):
 
     def _spend(self, dimensions: tuple[str, ...]) -> None:
         with self._lock:
+            # 先整体检查再统一扣减:若边扣减边检查,前一个维度已扣减而
+            # 后一个维度超限时,会留下部分扣减的不一致状态。
             for dimension in dimensions:
                 if self._remaining.get(dimension) == 0:
                     raise CallLimitExceededError(dimension, self._limits[dimension])
@@ -64,7 +66,7 @@ class CallBudget(BaseCallbackHandler):
 
 
 class ToolCallBudgetMiddleware(AgentMiddleware):
-    """Check the shared budget before invoking a registered tool."""
+    """在调用已注册的 Tool 之前检查共享预算。"""
 
     def __init__(self, *, mcp_tools: Iterable[str]) -> None:
         self._mcp_tools = frozenset(mcp_tools)
@@ -90,6 +92,7 @@ class ToolCallBudgetMiddleware(AgentMiddleware):
             return None
         name = request.tool_call["name"]
         callbacks = request.runtime.config.get("callbacks")
+        # callbacks 可能是回调管理器,也可能是处理器列表,两种形态都要兼容。
         handlers = (
             callbacks.handlers
             if isinstance(callbacks, BaseCallbackManager)
@@ -100,6 +103,8 @@ class ToolCallBudgetMiddleware(AgentMiddleware):
                 if isinstance(handler, CallBudget):
                     handler.spend_tool(mcp=name in self._mcp_tools)
         except CallLimitExceededError as error:
+            # 超限时不抛异常,而是返回 error ToolMessage,让模型看到原因,
+            # 改用现有结果或剩余预算内的其他工具继续执行。
             return ToolMessage(
                 f"{error} Use available results or a tool with remaining budget.",
                 name=name,

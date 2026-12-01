@@ -1,4 +1,4 @@
-"""Delegate scoped tasks from a LangChain Agent to specialist Agents."""
+"""把 LangChain Agent 中范围受限的任务委派给专家 Agent。"""
 
 import json
 from collections.abc import Awaitable, Callable, Sequence
@@ -22,7 +22,7 @@ from harness.skills.middleware import SkillsMiddleware
 
 @dataclass(frozen=True, slots=True)
 class SubagentSpec:
-    """Configure a role advertised to the parent Agent."""
+    """描述向父 Agent 展示的一个 Subagent 角色。"""
 
     name: str
     description: str
@@ -34,7 +34,7 @@ class SubagentSpec:
 
 
 class SubagentsMiddleware(AgentMiddleware):
-    """Let a parent Agent choose and invoke a configured Subagent."""
+    """让父 Agent 选择并调用已配置的 Subagent。"""
 
     def __init__(
         self,
@@ -42,6 +42,7 @@ class SubagentsMiddleware(AgentMiddleware):
         *,
         default_model: str | BaseChatModel | None = None,
     ) -> None:
+        """预构建各 Subagent 的 Agent 实例,并生成 delegate 工具。"""
         agents = {}
         catalog = []
         for spec in subagents:
@@ -75,6 +76,7 @@ class SubagentsMiddleware(AgentMiddleware):
 
         self.tools = ()
         self._prompt = ""
+        # 没有任何 Subagent 时不注册 delegate 工具,提示词保持为空,wrap_model_call 直接透传。
         if not agents:
             return
 
@@ -102,6 +104,7 @@ class SubagentsMiddleware(AgentMiddleware):
             try:
                 result = agents[name].invoke(payload, config)
             except CallLimitExceededError:
+                # 预算超限需由外层统一处理,不包装成 ToolException。
                 raise
             except Exception as error:
                 raise ToolException(
@@ -114,6 +117,7 @@ class SubagentsMiddleware(AgentMiddleware):
             try:
                 result = await agents[name].ainvoke(payload, config)
             except CallLimitExceededError:
+                # 预算超限需由外层统一处理,不包装成 ToolException。
                 raise
             except Exception as error:
                 raise ToolException(
@@ -135,6 +139,7 @@ class SubagentsMiddleware(AgentMiddleware):
     def wrap_model_call(
         self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
     ) -> ModelResponse:
+        """在发起模型请求前把 Subagent 目录追加到系统提示词。"""
         return handler(self._with_subagents(request))
 
     async def awrap_model_call(
@@ -142,9 +147,11 @@ class SubagentsMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
+        """wrap_model_call 的异步版本。"""
         return await handler(self._with_subagents(request))
 
     def _with_subagents(self, request: ModelRequest) -> ModelRequest:
+        """把 Subagent 目录追加到系统提示词之后;无 Subagent 时原样返回。"""
         if not self._prompt:
             return request
         return request.override(

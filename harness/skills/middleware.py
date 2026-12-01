@@ -1,4 +1,4 @@
-"""Expose a Skill registry to a LangChain agent."""
+"""向 LangChain agent 暴露 Skill 注册表。"""
 
 import asyncio
 import json
@@ -21,21 +21,21 @@ from .registry import SkillError, SkillRegistry
 
 @dataclass(frozen=True, slots=True)
 class SkillsContext:
-    """Skill selection and an optional registry for the current invocation."""
+    """本次调用选中的 Skill 以及可选的注册表。"""
 
     active_skills: tuple[str, ...] = ()
     skill_registry: SkillRegistry | None = field(default=None, kw_only=True, repr=False)
 
 
 class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
-    """Let the model select Skills by description and fetch them through tools."""
+    """让模型按描述选择 Skill，并通过工具获取其内容。"""
 
     def __init__(self, registry: SkillRegistry | None = None) -> None:
         self._registry = registry if registry is not None else SkillRegistry(())
 
         @tool
         def load_skill(name: str, runtime: ToolRuntime[Any, Any]) -> str:
-            """Load the Markdown instructions of a Skill by its catalog name."""
+            """按目录中的名称加载 Skill 的 Markdown 说明。"""
             try:
                 return self._registry_for(runtime.context).load_skill(name)
             except SkillError as error:
@@ -45,7 +45,7 @@ class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
         def read_skill_resource(
             name: str, relative_path: str, runtime: ToolRuntime[Any, Any]
         ) -> str:
-            """Read a UTF-8 resource using its path relative to the named Skill directory."""
+            """读取 UTF-8 资源文件，路径相对于指定 Skill 的目录。"""
             try:
                 return self._registry_for(runtime.context).read_resource(
                     name, relative_path
@@ -80,11 +80,13 @@ class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
         self, request: ModelRequest[SkillsContext]
     ) -> ModelRequest[SkillsContext]:
         context = request.runtime.context
+        # dict.fromkeys 在去重的同时保留原始顺序。
         active_skills = tuple(dict.fromkeys(getattr(context, "active_skills", ())))
         registry = self._registry_for(context)
         skills = registry.list_skills()
         has_invocation_registry = getattr(context, "skill_registry", None) is not None
         if not skills and not active_skills:
+            # 没有任何 Skill 可用时，把 Skill 相关工具从本次请求中移除。
             request = request.override(
                 tools=[tool for tool in request.tools if tool not in self.tools]
             )

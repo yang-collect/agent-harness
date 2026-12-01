@@ -1,1 +1,1 @@
-"""Components for building agents."""
+"""用于构建 Agent 的组件集合。"""

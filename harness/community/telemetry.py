@@ -1,4 +1,4 @@
-"""Record an Agent execution and its LangChain steps as OpenTelemetry spans."""
+"""把一次 Agent 执行及其 LangChain 各步骤记录为 OpenTelemetry Span。"""
 
 import json
 import logging
@@ -25,6 +25,7 @@ from harness.usage import TokenUsageCallbackHandler
 
 _LOGGER = logging.getLogger(__name__)
 _SCOPE = "agent-harness"
+# 键名比较时会去掉分隔符并转小写,因此这里统一使用无分隔符的小写形式。
 _SENSITIVE_KEYS = {
     "apikey",
     "authorization",
@@ -46,6 +47,7 @@ _SENSITIVE_KEYS = {
 
 
 def _langfuse_trace_options():
+    """从环境变量读取 Langfuse 直连导出配置;配置不全时返回空选项并告警。"""
     base_url = getenv("LANGFUSE_BASE_URL") or getenv("LANGFUSE_HOST")
     public_key = getenv("LANGFUSE_PUBLIC_KEY")
     secret_key = getenv("LANGFUSE_SECRET_KEY")
@@ -69,7 +71,7 @@ def _langfuse_trace_options():
 
 @contextmanager
 def open_otlp_telemetry(*, export_traces=True, export_logs=True):
-    """Configure OTLP/HTTP exporters, with optional direct Langfuse traces."""
+    """配置 OTLP/HTTP 导出器,追踪可选择直连 Langfuse 导出。"""
     if getenv("OTEL_SDK_DISABLED", "").lower() == "true":
         yield None
         return
@@ -77,8 +79,10 @@ def open_otlp_telemetry(*, export_traces=True, export_logs=True):
     endpoint = getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
     traces_endpoint = getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or endpoint
     logs_endpoint = getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") or endpoint
+    # 兼容标准 OTEL 环境变量:显式设为 none 时关闭对应信号。
     export_traces = export_traces and getenv("OTEL_TRACES_EXPORTER") != "none"
     export_logs = export_logs and getenv("OTEL_LOGS_EXPORTER") != "none"
+    # 未配置追踪端点时,尝试回退到 Langfuse 直连导出。
     langfuse = (
         _langfuse_trace_options() if export_traces and not traces_endpoint else {}
     )
@@ -97,6 +101,7 @@ def open_otlp_telemetry(*, export_traces=True, export_logs=True):
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
     resource = Resource.create()
+    # 未显式设置服务名时,替换掉 SDK 自动生成的 unknown_service 默认值。
     if resource.attributes["service.name"].startswith("unknown_service"):
         resource = resource.merge(Resource({"service.name": _SCOPE}))
 
@@ -105,6 +110,7 @@ def open_otlp_telemetry(*, export_traces=True, export_logs=True):
         stack.callback(tp.shutdown)
         lp = LoggerProvider(resource=resource, shutdown_on_exit=False)
         stack.callback(lp.shutdown)
+        # 追踪与日志两条信号链分别装配导出器;Langfuse 选项只作用于追踪。
         for enabled, signal, options, exporter, processor, add in (
             (
                 export_traces,
@@ -128,6 +134,7 @@ def open_otlp_telemetry(*, export_traces=True, export_logs=True):
             protocol = getenv(f"OTEL_EXPORTER_OTLP_{signal}_PROTOCOL") or getenv(
                 "OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"
             )
+            # 本模块只装配 HTTP/protobuf 形式的导出器,其他协议一律告警后跳过。
             if not options and protocol != "http/protobuf":
                 _LOGGER.warning(
                     "Harness OTLP %s exporter requires http/protobuf", signal.lower()
@@ -145,6 +152,7 @@ def open_otlp_telemetry(*, export_traces=True, export_logs=True):
 
 
 def _payload(value):
+    """把任意运行时对象递归转换为可安全写入 Span 的 JSON 兼容结构。"""
     if isinstance(value, Interrupt):
         return {"id": value.id, "value": _payload(value.value)}
     if isinstance(value, Command):
@@ -161,6 +169,7 @@ def _payload(value):
             "name": value.name,
         }
         if isinstance(value, AIMessage):
+            # 无效工具调用的参数同样需要脱敏。
             message.update(
                 tool_calls=value.tool_calls,
                 invalid_tool_calls=[
@@ -169,6 +178,7 @@ def _payload(value):
                 ],
             )
         if isinstance(value, ToolMessage):
+            # 工具结果内容来自外部,需递归脱敏。
             message.update(
                 content=_redact_json(value.content),
                 tool_call_id=value.tool_call_id,
@@ -177,6 +187,7 @@ def _payload(value):
             )
         return _payload(message)
     if isinstance(value, Mapping):
+        # 丢弃非字符串键与疑似敏感的键,防止密钥类内容进入遥测。
         return {
             key: _payload(item)
             for key, item in value.items()
@@ -188,10 +199,12 @@ def _payload(value):
         return _payload(value.model_dump())
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
+    # 其余类型只记录类型名,避免不可序列化对象破坏 Span 属性。
     return {"omitted_type": type(value).__name__}
 
 
 def _sensitive_key(key: str) -> bool:
+    """判断键名是否疑似敏感;比较时忽略大小写与分隔符。"""
     normalized = key.lower().replace("_", "").replace("-", "")
     return normalized in _SENSITIVE_KEYS or normalized.endswith(
         ("apikey", "password", "secretkey")
@@ -199,6 +212,7 @@ def _sensitive_key(key: str) -> bool:
 
 
 def _redact_json(value):
+    """若字符串本身是序列化后的 JSON,则递归脱敏后重新序列化。"""
     if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
         try:
             parsed = json.loads(value)
@@ -211,6 +225,7 @@ def _redact_json(value):
 
 
 def _content(span, part, value):
+    """把载荷序列化后写入 Span 属性;失败只降级记录,不影响主流程。"""
     if not span.is_recording():
         return
     try:
@@ -223,6 +238,7 @@ def _content(span, part, value):
 
 
 def _outcome(error):
+    """根据异常类型推断本次运行结果的分类。"""
     if error is None:
         return "ok"
     if isinstance(error, (CancelledError, GeneratorExit)):
@@ -233,6 +249,7 @@ def _outcome(error):
 
 
 def _stamp(span, outcome, error=None):
+    """在 Span 上写入结果标记;出错时额外标注错误类型与状态。"""
     span.set_attribute("harness.outcome", outcome)
     span.set_attribute("langfuse.observation.metadata.outcome", outcome)
     if outcome == "error":
@@ -243,8 +260,9 @@ def _stamp(span, outcome, error=None):
 
 
 class ExecutionTelemetry(BaseCallbackHandler):
-    """Resolve LangChain callback ancestry without leaving active spans at a yield."""
+    """自行还原 LangChain 回调的父子谱系,避免在 yield 挂起点留下仍活跃的 Span。"""
 
+    # 让 LangChain 在调用线程内同步执行本回调,保证 Span 谱系与加锁的正确性。
     run_inline = True
 
     def __init__(
@@ -264,6 +282,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         self._tool_errors = {}
         self._output = None
         self._usage = TokenUsageCallbackHandler()
+        # 若调用方已在 config 中指定 run_id 则复用,否则生成新的根回调 ID。
         self.callback_id = config.get("run_id") or uuid4()
         ids = {"run_id": str(uuid4())}
         configurable = config.get("configurable", {})
@@ -271,23 +290,28 @@ class ExecutionTelemetry(BaseCallbackHandler):
         if thread is not None:
             ids["thread_id"] = str(thread)
         ids["turn_id"] = str(configurable.get("harness_turn_id") or uuid4())
+        # 同一组标识同时写入 harness.* 与 langfuse.* 属性,便于在不同后端检索。
         self._attributes = {
             **{f"harness.{key.replace('_', '.')}": value for key, value in ids.items()},
             **{f"langfuse.trace.metadata.{key}": value for key, value in ids.items()},
         }
         if thread is not None:
+            # thread_id 在 Langfuse 中对应会话 ID。
             self._attributes["langfuse.session.id"] = str(thread)
         if request_id := configurable.get("harness_request_id"):
             self._attributes["harness.request.id"] = str(request_id)
         upstream = trace.get_current_span().get_span_context()
+        # 用全新 Context 启动根 Span,不挂到调用方的活跃 Span 上;外部上下文仅以 Link 关联。
         self._root = tracer.start_span(
             "harness.agent.run",
             context=Context(),
             attributes=self._span_attributes("agent", name),
             links=[trace.Link(upstream)] if upstream.is_valid else None,
         )
+        # LangGraph 从中断恢复时输入为 None,此时以占位内容记录。
         _content(self._root, "input", {"action": "retry"} if inputs is None else inputs)
         self._event(self._root, "harness.run.started")
+        # 记录被恢复的中断 ID,便于在追踪中把中断与恢复串联起来。
         if isinstance(inputs, Command) and inputs.resume is not None:
             for interrupt_id in (
                 inputs.resume if isinstance(inputs.resume, dict) else [None]
@@ -296,6 +320,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
                 self._event(self._root, "harness.interrupt.resumed", **attrs)
 
     def _span_attributes(self, kind, agent_name):
+        """生成包含公共标识、Agent 名与 Span 类型的属性集。"""
         return {
             **self._attributes,
             "harness.agent.name": agent_name,
@@ -304,6 +329,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         }
 
     def _event(self, span, event, *, severity=SeverityNumber.INFO, **attrs):
+        """把事件写入 OTel Logger;未配置 Logger 时静默跳过。"""
         if self._logger is None:
             return
         try:
@@ -324,13 +350,16 @@ class ExecutionTelemetry(BaseCallbackHandler):
             _LOGGER.warning("Telemetry log capture failed (%s)", type(error).__name__)
 
     def _start(self, name, kind, run_id, parent_id, metadata, inputs, **attrs):
+        """开启步骤 Span,并挂到回调谱系中最近的已知父 Span 上。"""
         agent = (metadata or {}).get("lc_agent_name") or self._name
         cursor = parent_id
+        # 父 Span 可能尚未记录(回调乱序到达),沿 parent 链向上找最近的已知祖先。
         while cursor is not None and cursor not in self._steps:
             cursor = self._parents.get(cursor)
         parent = self._steps[cursor] if cursor is not None else self._root
         span = self._tracer.start_span(
             name,
+            # 传入全新 Context,避免把新 Span 挂到当前线程的活跃 Span 上。
             context=trace.set_span_in_context(parent, Context()),
             attributes={
                 **self._span_attributes(kind, agent),
@@ -345,6 +374,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         return span
 
     def _end(self, run_id, output=None, error=None, outcome=None):
+        """结束步骤 Span,写入输出与结果标记。"""
         span = self._steps.pop(run_id, None)
         if span is None:
             return
@@ -381,6 +411,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         )
         with self._lock:
             self._parents[run_id] = parent_run_id
+            # 工具运行之下又带 Subagent 标记的 chain,即一次委派,单独开 Span。
             if parent_run_id in self._tool_runs and (metadata or {}).get(
                 SUBAGENT_RUN_METADATA_KEY
             ):
@@ -397,6 +428,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         self._usage.on_chain_end(run_id=run_id)
         with self._lock:
             if run_id == self.callback_id:
+                # 根链结束时先暂存输出,根 Span 留到 finish 统一收尾。
                 self._output = outputs
             else:
                 self._end(run_id, self._result(outputs))
@@ -423,6 +455,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         )
         name = serialized["name"]
         with self._lock:
+            # 记录工具运行 ID,供后续判断 chain 是否发生在工具之下(委派场景)。
             self._tool_runs.add(run_id)
             self._counts["tool_calls"] += 1
             self._start(
@@ -442,6 +475,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
     def on_tool_end(self, output, *, run_id, **kwargs):
         self._usage.on_tool_end(run_id=run_id)
         with self._lock:
+            # 工具以错误结果正常返回时,Span 同样标记为 error。
             self._end(
                 run_id,
                 output,
@@ -484,6 +518,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         if provider := metadata.get("ls_provider"):
             attrs["gen_ai.provider.name"] = provider
         if metadata.get("lc_source") == "summarization":
+            # 标记由摘要 Middleware 发起的调用,便于区分模型用途。
             attrs["harness.llm.purpose"] = "summarization"
         with self._lock:
             self._counts["model_calls"] += 1
@@ -501,6 +536,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         self._usage.on_llm_new_token(token, run_id=run_id, chunk=chunk)
         with self._lock:
             if run_id in self._steps:
+                # 流式调用先累积增量,最终响应缺席时可退回用作 Span 输出。
                 value = getattr(chunk, "message", token)
                 self._partial.setdefault(run_id, []).append(value)
 
@@ -520,6 +556,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         self._finish_model(run_id, response, error)
 
     def _finish_model(self, run_id, response, error=None, outcome=None):
+        """结束一次模型调用的 Span,补齐缓存命中、模型名与 Token 用量等属性。"""
         with self._lock:
             span = self._steps.get(run_id)
             if span is not None and (call := self._usage.get_call(run_id)) is not None:
@@ -559,15 +596,18 @@ class ExecutionTelemetry(BaseCallbackHandler):
                 if response
                 else []
             )
+            # 没有最终响应时,退回使用累积的流式增量作为输出。
             output = outputs or (
                 {"partial": True, "chunks": partial} if partial else None
             )
             self._end(run_id, output, error, outcome)
 
     def observe_update(self, data):
+        """从图状态更新中观测中断与工具错误,并上报为根 Span 事件。"""
         if not isinstance(data, Mapping):
             return
         for item in data.get("__interrupt__", ()):
+            # 同一中断只上报一次。
             if item.id not in self._interrupts:
                 self._interrupts[item.id] = item
                 self._event(
@@ -576,6 +616,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
                     **{"harness.interrupt.id": item.id},
                 )
         for update in data.values():
+            # Command 包装的更新取其内部 update 字段。
             if isinstance(update, Command):
                 update = update.update
             if not isinstance(update, Mapping):
@@ -588,12 +629,14 @@ class ExecutionTelemetry(BaseCallbackHandler):
             for message in messages:
                 if not isinstance(message, ToolMessage) or message.status != "error":
                     continue
+                # 同一工具错误结果只上报一次。
                 if message.tool_call_id in self._tool_errors:
                     continue
                 self._tool_errors[message.tool_call_id] = message
                 attrs = {"gen_ai.tool.call.id": message.tool_call_id}
                 if message.name:
                     attrs["gen_ai.tool.name"] = message.name
+                # 带 call_limit 元数据的错误说明是调用预算拦截,单独发事件。
                 limit = message.response_metadata.get("call_limit")
                 if isinstance(limit, dict) and {"dimension", "limit"} <= limit.keys():
                     attrs.update(
@@ -618,6 +661,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
 
     @staticmethod
     def _result(outputs):
+        """只提取最终消息与结构化结果,避免把整个图状态写进 Span。"""
         if not isinstance(outputs, Mapping):
             return outputs
         messages = outputs.get("messages", ())
@@ -631,12 +675,15 @@ class ExecutionTelemetry(BaseCallbackHandler):
         }
 
     def finish(self, error=None):
+        """结束根 Span:收尾所有未完成步骤、汇总用量并写入最终输出。"""
         with self._lock:
             self._usage.__exit__(type(error) if error else None, error, None)
             outcome = _outcome(error)
+            # 正常结束但仍有未恢复的中断时,结果视为 interrupted。
             if outcome == "ok" and self._interrupts:
                 outcome = "interrupted"
             usage = self._usage.report()
+            # 逆序收尾尚未结束的步骤 Span,通常意味着执行被取消或中断。
             for run_id in tuple(self._steps)[::-1]:
                 self._finish_model(
                     run_id,
