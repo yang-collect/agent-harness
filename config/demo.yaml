@@ -1,0 +1,4 @@
+models:
+  default:
+    protocol: local-demo
+    model: harness-demo

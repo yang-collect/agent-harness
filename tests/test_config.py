@@ -1,0 +1,574 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from textwrap import dedent
+from unittest import TestCase
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+from langchain.tools import tool
+from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+from pydantic import ValidationError
+
+from harness.agents.configured import open_agent
+from harness.config import ConfigError, load_agent_config, load_global_config
+from tests.helpers import RecordingModel, tool_call
+from tests.test_nacos import json_response, login_response, skill_zip
+
+
+@tool
+def heading() -> str:
+    """Return the document heading."""
+    return "Release notes"
+
+
+class ConfigTests(TestCase):
+    def setUp(self):
+        temporary = self.enterContext(TemporaryDirectory())
+        self.root = Path(temporary)
+        self.global_file = self.write(
+            "env/global.yaml",
+            """
+            models:
+              main: {protocol: demo, model: writer}
+              compact: {protocol: demo, model: summarizer}
+            subagents:
+              editor:
+                description: Edit the document
+                config: ../roles/editor.yaml
+            """,
+        )
+        self.agent_file = self.root / "roles/writer.yaml"
+        self.write(
+            "roles/editor.yaml",
+            """
+            model: {protocol: demo, model: editor}
+            system_prompt: Edit for clarity.
+            """,
+        )
+
+    def write(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(dedent(content).lstrip(), encoding="utf-8")
+        return path
+
+    def test_builds_agent_with_registered_tool_local_skill_and_subagent(self):
+        self.write(
+            "roles/writer.yaml",
+            """
+            name: writer
+            system_prompt: Write the release notes.
+            model: main
+            tools: [document_heading]
+            skills:
+              paths: [./skills]
+            subagents: [editor]
+            """,
+        )
+        self.write(
+            "roles/skills/release/SKILL.md",
+            """
+            ---
+            name: release
+            description: Format release notes
+            ---
+            List breaking changes first.
+            """,
+        )
+        writer = RecordingModel(
+            responses=[
+                tool_call("heading", {}),
+                tool_call("load_skill", {"name": "release"}),
+                tool_call("delegate", {"name": "editor", "task": "Edit the notes."}),
+                AIMessage(content="Done"),
+            ]
+        )
+        editor = RecordingModel(responses=[AIMessage(content="Edited")])
+
+        with open_agent(
+            self.global_file,
+            self.agent_file,
+            tools={"document_heading": heading},
+            adapters={
+                "demo": lambda *, model: {"writer": writer, "editor": editor}[model]
+            },
+        ) as agent:
+            result = agent.invoke({"messages": [{"role": "user", "content": "Draft."}]})
+
+        self.assertIn("Write the release notes.", writer.requests[0][0].text)
+        self.assertIn("Edit the document", writer.requests[0][0].text)
+        self.assertEqual(editor.requests[0][0].text, "Edit for clarity.")
+        self.assertEqual(
+            [
+                message.text
+                for message in result["messages"]
+                if isinstance(message, ToolMessage)
+            ],
+            ["Release notes", "List breaking changes first.\n", "Edited"],
+        )
+
+    def test_open_agent_streams_token_estimate_with_resolved_skills(self):
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            system_prompt: Write release notes.
+            token_estimation: true
+            skills:
+              paths: [./skills]
+            """,
+        )
+        self.write(
+            "roles/skills/release/SKILL.md",
+            """
+            ---
+            name: release
+            description: Format release notes
+            ---
+            List breaking changes first.
+            """,
+        )
+        model = RecordingModel(responses=[AIMessage(content="Done")])
+        with open_agent(
+            self.global_file, self.agent_file, adapters={"demo": lambda **kwargs: model}
+        ) as agent:
+            events = list(
+                agent.stream(
+                    {"messages": [{"role": "user", "content": "Draft."}]},
+                    stream_mode="custom",
+                )
+            )
+
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["type"], "token_estimate")
+        self.assertGreater(events[0]["estimated_input_tokens"], 50)
+
+    def test_open_agent_enables_clarification_from_yaml(self):
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            clarification: true
+            call_limits: {total_calls: 2}
+            """,
+        )
+        writer = RecordingModel(
+            responses=[
+                tool_call("ask_clarification", {"question": "Which version?"}),
+                AIMessage(content="Done"),
+            ]
+        )
+        config = {"configurable": {"thread_id": "release-notes"}}
+        with open_agent(
+            self.global_file,
+            self.agent_file,
+            adapters={"demo": lambda *, model: writer},
+            checkpointer=InMemorySaver(),
+        ) as agent:
+            result = agent.invoke(
+                {"messages": [{"role": "user", "content": "Draft."}]}, config
+            )
+            (request,) = result["__interrupt__"]
+            resumed = agent.invoke(
+                Command(resume={request.id: {"answer": "Version 2"}}), config
+            )
+
+        self.assertEqual(request.value["question"], "Which version?")
+        self.assertEqual(resumed["messages"][-2].text, "Version 2")
+
+    def test_tool_approval_requires_a_checkpointer(self):
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            tools: [document_heading]
+            tool_approval: {tools: [document_heading]}
+            """,
+        )
+        with (
+            self.assertRaisesRegex(
+                ConfigError, "tool_approval requires a checkpointer"
+            ),
+            open_agent(
+                self.global_file, self.agent_file, tools={"document_heading": heading}
+            ),
+        ):
+            self.fail("opened an agent without a checkpointer")
+
+    def test_tool_approval_rejects_unknown_aliases(self):
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            tools: [document_heading]
+            tool_approval: {tools: [heading]}
+            """,
+        )
+        with (
+            self.assertRaisesRegex(
+                ConfigError, "tool_approval.tools: inactive.*heading"
+            ),
+            open_agent(
+                self.global_file,
+                self.agent_file,
+                tools={"document_heading": heading},
+                checkpointer=InMemorySaver(),
+            ),
+        ):
+            self.fail("opened an agent with an inactive approval alias")
+
+    def test_tool_approval_routes_local_and_mcp_calls_by_interrupt_id(self):
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            tools: [write_document, remote_publish]
+            mcp_tools: [remote_publish]
+            tool_approval: {tools: [write_document], mcp: true}
+            call_limits: {tool_calls: 1}
+            """,
+        )
+        writes = []
+        publishes = []
+
+        @tool
+        def save(title: str) -> str:
+            """Save a local draft."""
+            writes.append(title)
+            return "Saved"
+
+        @tool
+        def publish(title: str) -> str:
+            """Publish the draft via an MCP tool."""
+            publishes.append(title)
+            return "Published"
+
+        writer = RecordingModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "local", "name": "save", "args": {"title": "Draft"}},
+                        {"id": "remote", "name": "publish", "args": {"title": "Draft"}},
+                    ],
+                ),
+                AIMessage(content="Done"),
+            ]
+        )
+        config = {"configurable": {"thread_id": "approval"}}
+        with open_agent(
+            self.global_file,
+            self.agent_file,
+            tools={"write_document": save, "remote_publish": publish},
+            adapters={"demo": lambda *, model: writer},
+            checkpointer=InMemorySaver(),
+        ) as agent:
+            paused = agent.invoke(
+                {"messages": [{"role": "user", "content": "Save and publish."}]}, config
+            )
+            tickets = {item.value["name"]: item for item in paused["__interrupt__"]}
+            self.assertEqual(set(tickets), {"save", "publish"})
+            self.assertEqual(tickets["publish"].value["type"], "tool_approval")
+            self.assertEqual(tickets["publish"].value["args"], {"title": "Draft"})
+            self.assertEqual((writes, publishes), ([], []))
+
+            with self.assertRaises(ValidationError):
+                agent.invoke(
+                    Command(resume={tickets["save"].id: {"type": "edit"}}), config
+                )
+            self.assertEqual((writes, publishes), ([], []))
+
+            result = agent.invoke(
+                Command(
+                    resume={
+                        tickets["publish"].id: {"type": "reject"},
+                        tickets["save"].id: {"type": "approve"},
+                    }
+                ),
+                config,
+            )
+
+        self.assertEqual((writes, publishes), (["Draft"], []))
+        results = {
+            message.tool_call_id: message
+            for message in result["messages"]
+            if isinstance(message, ToolMessage)
+        }
+        self.assertEqual(results["local"].text, "Saved")
+        self.assertEqual(results["remote"].status, "error")
+        self.assertIn("rejected", results["remote"].text)
+
+    def test_explicit_mcp_tools_take_priority_for_error_attribution(self):
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            tools: [legacy, classified]
+            mcp_tools: [classified]
+            tool_errors: {mcp_tools: [legacy]}
+            """,
+        )
+
+        @tool
+        def old_lookup() -> str:
+            """Look up a document locally."""
+            raise TimeoutError
+
+        @tool
+        def remote_lookup() -> str:
+            """Look up a document remotely."""
+            raise TimeoutError
+
+        model = RecordingModel(
+            responses=[
+                tool_call("old_lookup", {}),
+                tool_call("remote_lookup", {}),
+                AIMessage(content="Done"),
+            ]
+        )
+        with open_agent(
+            self.global_file,
+            self.agent_file,
+            tools={"legacy": old_lookup, "classified": remote_lookup},
+            adapters={"demo": lambda **_: model},
+        ) as agent:
+            result = agent.invoke({"messages": [("user", "Find the document")]})
+
+        sources = {
+            message.name: message.response_metadata["tool_error"]["source"]
+            for message in result["messages"]
+            if isinstance(message, ToolMessage)
+        }
+        self.assertEqual(sources, {"old_lookup": "tool", "remote_lookup": "mcp"})
+
+    def test_reports_top_level_only_settings_in_subagent_config(self):
+        self.write("roles/writer.yaml", "model: main\nsubagents: [editor]")
+        editor = self.write(
+            "roles/editor.yaml",
+            """
+            model: main
+            system_prompt: Edit the draft.
+            tools: [local_question]
+            clarification: true
+            call_limits: {llm_calls: 0}
+            """,
+        )
+
+        @tool
+        def ask_clarification() -> str:
+            """Return a local question without pausing execution."""
+            return "Which draft?"
+
+        with (
+            self.assertLogs("harness.agents.configured", level="WARNING") as logs,
+            open_agent(
+                self.global_file,
+                self.agent_file,
+                tools={"local_question": ask_clarification},
+                adapters={"demo": lambda **_: RecordingModel(responses=[])},
+            ),
+        ):
+            pass
+
+        warning = "\n".join(logs.output)
+        for setting in (str(editor.resolve()), "clarification", "call_limits"):
+            self.assertIn(setting, warning)
+
+    def test_summary_uses_configured_model_threshold_and_prompt(self):
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            summary:
+              model: compact
+              trigger: {unit: messages, value: 4}
+              keep: {unit: messages, value: 2}
+              prompt: "Condense this: {messages}"
+            """,
+        )
+        writer = RecordingModel(responses=[AIMessage(content="Done")])
+        summary = RecordingModel(responses=[AIMessage(content="Short history")])
+        with open_agent(
+            self.global_file,
+            self.agent_file,
+            adapters={
+                "demo": lambda *, model: {"writer": writer, "summarizer": summary}[
+                    model
+                ]
+            },
+        ) as agent:
+            agent.invoke(
+                {
+                    "messages": [
+                        {"role": "user", "content": "Old question"},
+                        {"role": "assistant", "content": "Old answer"},
+                        {"role": "user", "content": "Recent question"},
+                        {"role": "assistant", "content": "Recent answer"},
+                        {"role": "user", "content": "Continue"},
+                    ]
+                }
+            )
+        self.assertIn("Condense this:", summary.requests[0][-1].text)
+        self.assertTrue(
+            any("Short history" in message.text for message in writer.requests[0])
+        )
+        self.assertEqual(writer.requests[0][-1].text, "Continue")
+
+    def test_loads_cloud_resources_from_separate_urls_and_keeps_skill_files_open(self):
+        self.write(
+            "env/global.yaml",
+            """
+            models:
+              main: {protocol: demo, model: writer}
+            cloud:
+              prompt:
+                enabled: true
+                base_url: https://prompt.example/nacos
+                username: reader
+                password_env: REGISTRY_PASSWORD
+              skills:
+                enabled: true
+                base_url: https://skills.example/nacos
+                username: reader
+                password_env: REGISTRY_PASSWORD
+            """,
+        )
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            system_prompt: Local instructions.
+            cloud_prompt: {key: release, label: stable}
+            skills:
+              paths: [./skills]
+              cloud_names: [summarize]
+              version: "1.0.0"
+            """,
+        )
+        self.write(
+            "roles/skills/local/SKILL.md",
+            "---\nname: local\ndescription: Local skill\n---\nLocal body.\n",
+        )
+        self.write(
+            "roles/skills/summarize/SKILL.md",
+            "---\nname: summarize\ndescription: Local summary\n---\nLocal summary body.\n",
+        )
+        writer = RecordingModel(
+            responses=[
+                tool_call(
+                    "read_skill_resource",
+                    {"name": "summarize", "relative_path": "references/style.md"},
+                ),
+                AIMessage(content="Done"),
+            ]
+        )
+        with (
+            patch.dict("os.environ", {"REGISTRY_PASSWORD": "test"}),
+            patch("harness.community.nacosclient.build_opener") as opener,
+        ):
+            request = opener.return_value.open
+            request.side_effect = [
+                login_response(),
+                json_response({"code": 0, "data": {"template": "Cloud instructions."}}),
+                login_response(),
+                skill_zip(),
+            ]
+            with open_agent(
+                self.global_file,
+                self.agent_file,
+                adapters={"demo": lambda *, model: writer},
+            ) as agent:
+                result = agent.invoke(
+                    {"messages": [{"role": "user", "content": "Draft."}]}
+                )
+        self.assertEqual(
+            [
+                urlsplit(call.args[0].full_url).hostname
+                for call in request.call_args_list
+            ],
+            ["prompt.example", "prompt.example", "skills.example", "skills.example"],
+        )
+        self.assertIn("Cloud instructions.", writer.requests[0][0].text)
+        self.assertIn("Local skill", writer.requests[0][0].text)
+        self.assertEqual(result["messages"][-2].text, "Use plain language.\n")
+
+    def test_disabled_cloud_uses_local_prompt(self):
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            system_prompt: Local instructions.
+            cloud_prompt: {key: release}
+            skills: {cloud_names: [summarize]}
+            """,
+        )
+        writer = RecordingModel(responses=[AIMessage(content="Done")])
+        with open_agent(
+            self.global_file,
+            self.agent_file,
+            adapters={"demo": lambda *, model: writer},
+        ) as agent:
+            agent.invoke({"messages": [{"role": "user", "content": "Draft."}]})
+        self.assertEqual(writer.requests[0][0].text, "Local instructions.")
+
+    def test_rejects_invalid_yaml_fields_with_file_and_field_location(self):
+        for snippet, field in (
+            ("model: main\nsytem_prompt: hello", "sytem_prompt"),
+            ("model: main\nmodel: compact", "model"),
+            ("model: main\nsummary: {trigger: {unit: messages, value: 0}}", "summary"),
+            (
+                "model: main\ncloud_prompt: {key: a, label: x, version: '1'}",
+                "cloud_prompt",
+            ),
+            (
+                "model: main\nsummary: {trigger: {unit: tokens, value: 1000}, prompt: 'Summarize.'}",
+                "summary.prompt",
+            ),
+            (
+                "model: main\nsummary: {trigger: {unit: messages, value: 5}, keep: {unit: messages, value: 6}}",
+                "summary",
+            ),
+        ):
+            with self.subTest(snippet=snippet):
+                self.write("roles/writer.yaml", snippet)
+                with self.assertRaisesRegex(ConfigError, f"writer.yaml:.*{field}"):
+                    load_agent_config(self.agent_file)
+        self.write("env/global.yaml", "cloud: {skills: {enabled: true}}")
+        with self.assertRaisesRegex(ConfigError, "global.yaml:.*cloud"):
+            load_global_config(self.global_file)
+
+    def test_rejects_unresolved_references_before_building_a_model(self):
+        for snippet, reference in (
+            ("model: missing", "missing"),
+            ("model: main\ntools: [unregistered]", "unregistered"),
+            ("model: main\nmcp_tools: [unregistered]", "mcp_tools.*unregistered"),
+            ("model: main\nsubagents: [unknown_role]", "unknown_role"),
+            (
+                "model: main\nsummary: {model: missing, trigger: {unit: messages, value: 8}}",
+                "missing",
+            ),
+        ):
+            with self.subTest(reference=reference):
+                self.write("roles/writer.yaml", snippet)
+                with (
+                    self.assertRaisesRegex(ConfigError, reference),
+                    open_agent(
+                        self.global_file,
+                        self.agent_file,
+                        adapters={
+                            "demo": lambda *, model: self.fail(f"Built model {model}")
+                        },
+                    ),
+                ):
+                    self.fail("An invalid Agent was built")
+
+    def test_reports_cycles_in_subagent_configuration(self):
+        self.write("roles/writer.yaml", "model: main\nsubagents: [editor]")
+        self.write("roles/editor.yaml", "model: main\nsubagents: [editor]")
+        with (
+            self.assertRaisesRegex(ConfigError, "cycle.*editor"),
+            open_agent(self.global_file, self.agent_file),
+        ):
+            self.fail("A cyclic Agent was built")

@@ -1,0 +1,8 @@
+models:
+  default:
+    protocol: openai-chat-completions
+    model: GLM-5.3-Flash
+    api_key_env: API_KEY
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    timeout: 45
+    max_retries: 1

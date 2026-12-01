@@ -1,0 +1,28 @@
+name: release_writer
+model: default
+system_prompt: |
+  Write concise release notes based on the user's source material.
+  Ask the editor to review substantial drafts before delivering them.
+cloud_prompt:
+  key: release/writer
+  label: stable
+summary:
+  model: default
+  trigger: {unit: tokens, value: 8000}
+  keep: {unit: messages, value: 12}
+  prompt: |
+    Summarize the earlier conversation for the release notes writer.
+    Preserve confirmed changes, breaking changes, migration steps, and open questions.
+    Keep versions and dates as stated.
+
+    {messages}
+tool_output:
+  max_tokens_per_result: 2000
+  max_total_tokens: 8000
+tool_errors: {}
+tools: [release_format]
+skills:
+  paths: [./skills]
+  cloud_names: [release_notes]
+  label: stable
+subagents: [editor]

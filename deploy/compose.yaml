@@ -1,0 +1,28 @@
+name: harness
+
+services:
+  nacos:
+    image: nacos/nacos-server:v3.3.0
+    restart: unless-stopped
+    environment:
+      MODE: standalone
+      NACOS_AUTH_ENABLE: "true"
+      NACOS_AUTH_ADMIN_ENABLE: "true"
+      NACOS_AUTH_CONSOLE_ENABLE: "true"
+      NACOS_AUTH_TOKEN: "${NACOS_AUTH_TOKEN:?Set NACOS_AUTH_TOKEN in deploy/.env}"
+      NACOS_AUTH_IDENTITY_KEY: "${NACOS_AUTH_IDENTITY_KEY:?Set NACOS_AUTH_IDENTITY_KEY in deploy/.env}"
+      NACOS_AUTH_IDENTITY_VALUE: "${NACOS_AUTH_IDENTITY_VALUE:?Set NACOS_AUTH_IDENTITY_VALUE in deploy/.env}"
+    ports:
+      - "${NACOS_BIND_ADDRESS:-127.0.0.1}:${NACOS_CONSOLE_PORT:-8080}:8080"
+      - "${NACOS_BIND_ADDRESS:-127.0.0.1}:${NACOS_HTTP_PORT:-8848}:8848"
+    volumes:
+      - nacos-data:/home/nacos/data
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --show-error, --max-time, "5", "http://127.0.0.1:8080/v3/console/health/readiness"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 60s
+
+volumes:
+  nacos-data:

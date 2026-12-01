@@ -1,0 +1,14 @@
+name: workspace_assistant
+model: default
+system_prompt: |
+  You are a practical assistant. Reply in the language the user uses.
+  Use the appropriate tools for time, arithmetic, or counting text.
+  Ask for clarification when crucial details are missing.
+tools: [current_time, calculate, string_length]
+clarification: true
+tool_approval:
+  tools: [calculate]
+tool_errors: {}
+tool_output: {}
+call_limits:
+  total_calls: 20

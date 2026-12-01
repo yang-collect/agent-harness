@@ -1,0 +1,292 @@
+"""Load and validate the YAML settings for a Harness and its Agents."""
+
+from pathlib import Path
+from string import Formatter
+from typing import Annotated, Literal, Self
+from urllib.parse import urlsplit
+
+import yaml
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from yaml.nodes import MappingNode, ScalarNode
+
+from harness.llm import LLMConfig
+from harness.middleware.tool_output import (
+    DEFAULT_MAX_TOKENS_PER_RESULT,
+    DEFAULT_MAX_TOTAL_TOKENS,
+)
+from harness.tools.docker_sandbox import (
+    DEFAULT_IMAGE,
+    DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_TIMEOUT_SECONDS,
+)
+
+__all__ = [
+    "AgentConfig",
+    "ConfigError",
+    "GlobalConfig",
+    "load_agent_config",
+    "load_global_config",
+]
+
+type NonBlank = Annotated[str, StringConstraints(pattern=r"\S")]
+type Name = Annotated[str, StringConstraints(pattern=r"^\S+$")]
+type PositiveInt = Annotated[int, Field(gt=0)]
+type PositiveFloat = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+class ConfigError(ValueError):
+    """A YAML setting or reference could not be resolved."""
+
+
+class _Settings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ModelConfig(_Settings):
+    protocol: Name
+    model: NonBlank
+    base_url: NonBlank | None = None
+    api_key_env: Name | None = None
+    timeout: PositiveFloat | None = None
+    max_retries: Annotated[int, Field(ge=0)] | None = None
+    options: dict[str, JsonValue] = Field(default_factory=dict, repr=False)
+
+    def to_llm_config(self) -> LLMConfig:
+        return LLMConfig(
+            protocol=self.protocol,
+            model=self.model,
+            base_url=self.base_url,
+            api_key_env=self.api_key_env,
+            timeout=self.timeout,
+            max_retries=self.max_retries,
+            options=self.options,
+        )
+
+    @model_validator(mode="after")
+    def validate_connection(self) -> Self:
+        self.to_llm_config()
+        return self
+
+
+class NacosEndpointConfig(_Settings):
+    enabled: bool = False
+    base_url: NonBlank | None = None
+    username: NonBlank | None = None
+    password_env: Name | None = None
+    namespace_id: NonBlank = "public"
+    timeout: PositiveFloat = 10.0
+
+    @model_validator(mode="after")
+    def validate_endpoint(self) -> Self:
+        if self.enabled and not (self.base_url and self.username and self.password_env):
+            raise ValueError(
+                "enabled endpoints require base_url, username and password_env"
+            )
+        if self.base_url is not None:
+            url = urlsplit(self.base_url)
+            if (
+                url.scheme not in {"http", "https"}
+                or not url.hostname
+                or url.username is not None
+                or url.query
+                or url.fragment
+            ):
+                raise ValueError(
+                    "base_url must be an HTTP(S) URL without credentials, query or fragment"
+                )
+        return self
+
+
+class _CloudConfig(_Settings):
+    prompt: NacosEndpointConfig = Field(default_factory=NacosEndpointConfig)
+    skills: NacosEndpointConfig = Field(default_factory=NacosEndpointConfig)
+
+
+class _SubagentConfig(_Settings):
+    description: NonBlank
+    config: NonBlank
+
+
+class GlobalConfig(_Settings):
+    """Model aliases, Nacos endpoints and named Subagent config files."""
+
+    models: dict[Name, ModelConfig] = Field(default_factory=dict)
+    cloud: _CloudConfig = Field(default_factory=_CloudConfig)
+    subagents: dict[Name, _SubagentConfig] = Field(default_factory=dict)
+
+
+class _ResourceVersion(_Settings):
+    version: NonBlank | None = None
+    label: NonBlank | None = None
+
+    @model_validator(mode="after")
+    def validate_selector(self) -> Self:
+        if self.version is not None and self.label is not None:
+            raise ValueError("set either version or label")
+        return self
+
+
+class _CloudPrompt(_ResourceVersion):
+    key: NonBlank
+
+
+class _SkillsConfig(_ResourceVersion):
+    paths: list[NonBlank] = Field(default_factory=list)
+    cloud_names: list[Name] = Field(default_factory=list)
+
+
+class _SummaryThreshold(_Settings):
+    unit: Literal["tokens", "messages"]
+    value: PositiveInt
+
+    def as_tuple(self) -> tuple[Literal["tokens", "messages"], int]:
+        return self.unit, self.value
+
+
+class _SummaryConfig(_Settings):
+    model: Name | ModelConfig | None = None
+    trigger: _SummaryThreshold
+    keep: _SummaryThreshold = Field(
+        default_factory=lambda: _SummaryThreshold(unit="messages", value=6)
+    )
+    prompt: NonBlank | None = None
+
+    @field_validator("prompt")
+    @classmethod
+    def validate_prompt(cls, prompt: str | None) -> str | None:
+        if prompt is not None:
+            fields = [
+                (name, spec, conversion)
+                for _, name, spec, conversion in Formatter().parse(prompt)
+                if name is not None
+            ]
+            if not fields or any(field != ("messages", "", None) for field in fields):
+                raise ValueError(
+                    "summary prompt must include {messages} as its only placeholder"
+                )
+        return prompt
+
+    @model_validator(mode="after")
+    def validate_thresholds(self) -> Self:
+        if (
+            self.trigger.unit == self.keep.unit
+            and self.keep.value >= self.trigger.value
+        ):
+            raise ValueError(
+                "keep must be smaller than trigger when both use the same unit"
+            )
+        return self
+
+
+class _ToolOutputConfig(_Settings):
+    max_tokens_per_result: PositiveInt = DEFAULT_MAX_TOKENS_PER_RESULT
+    max_total_tokens: PositiveInt = DEFAULT_MAX_TOTAL_TOKENS
+
+
+class _ToolErrorConfig(_Settings):
+    mcp_tools: list[Name] = Field(default_factory=list)
+
+
+class _ToolApprovalConfig(_Settings):
+    tools: list[Name] = Field(default_factory=list)
+    mcp: bool = False
+
+
+class _DockerSandboxConfig(_Settings):
+    image: Name = DEFAULT_IMAGE
+    timeout_seconds: PositiveInt = DEFAULT_TIMEOUT_SECONDS
+    max_output_bytes: PositiveInt = DEFAULT_MAX_OUTPUT_BYTES
+
+
+type CallCount = Annotated[int, Field(ge=0)]
+
+
+class CallLimitsConfig(_Settings):
+    total_calls: CallCount | None = None
+    tool_calls: CallCount | None = None
+    mcp_calls: CallCount | None = None
+    llm_calls: CallCount | None = None
+
+
+class AgentConfig(_Settings):
+    """Settings for a single Agent, including one referenced as a Subagent."""
+
+    name: Name | None = None
+    model: Name | ModelConfig
+    system_prompt: NonBlank | None = None
+    cloud_prompt: _CloudPrompt | None = None
+    summary: _SummaryConfig | None = None
+    token_estimation: bool = False
+    clarification: bool = False
+    tool_approval: _ToolApprovalConfig | None = None
+    tool_output: _ToolOutputConfig | None = None
+    tool_errors: _ToolErrorConfig | None = None
+    call_limits: CallLimitsConfig | None = None
+    tools: list[Name] = Field(default_factory=list)
+    mcp_tools: list[Name] | None = None
+    docker_sandbox: _DockerSandboxConfig = Field(default_factory=_DockerSandboxConfig)
+    skills: _SkillsConfig = Field(default_factory=_SkillsConfig)
+    subagents: list[Name] = Field(default_factory=list)
+
+
+class _ConfigLoader(yaml.SafeLoader):
+    def construct_mapping(self, node: MappingNode, deep: bool = False) -> dict:
+        keys = set()
+        for key_node, _ in node.value:
+            if (
+                not isinstance(key_node, ScalarNode)
+                or key_node.tag != "tag:yaml.org,2002:str"
+            ):
+                raise ConfigError(
+                    f"line {key_node.start_mark.line + 1}: mapping keys must be strings"
+                )
+            if key_node.value in keys:
+                raise ConfigError(
+                    f"line {key_node.start_mark.line + 1}: duplicate key {key_node.value!r}"
+                )
+            keys.add(key_node.value)
+        return super().construct_mapping(node, deep=deep)
+
+
+def _load_config[Settings: _Settings](path: Path, schema: type[Settings]) -> Settings:
+    try:
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_ConfigLoader)
+    except ConfigError as error:
+        raise ConfigError(f"{path}: {error}") from None
+    except yaml.MarkedYAMLError as error:
+        mark = error.problem_mark
+        location = f" line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ConfigError(f"{path}:{location} invalid YAML") from None
+    except (OSError, UnicodeError, yaml.YAMLError, RecursionError) as error:
+        raise ConfigError(
+            f"{path}: unable to read YAML ({type(error).__name__})"
+        ) from None
+    try:
+        return schema.model_validate(data)
+    except ValidationError as error:
+        problems = []
+        for issue in error.errors(
+            include_input=False, include_url=False, include_context=False
+        ):
+            field = ".".join(map(str, issue["loc"]))
+            problems.append(f"{field}: {issue['msg']}" if field else issue["msg"])
+        raise ConfigError(f"{path}: {', '.join(problems)}") from None
+
+
+def load_global_config(path: str | Path) -> GlobalConfig:
+    """Read one global YAML file without connecting to external services."""
+    return _load_config(Path(path), GlobalConfig)
+
+
+def load_agent_config(path: str | Path) -> AgentConfig:
+    """Read one Agent YAML file without building its Agent."""
+    return _load_config(Path(path), AgentConfig)

@@ -1,0 +1,681 @@
+"""Record an Agent execution and its LangChain steps as OpenTelemetry spans."""
+
+import json
+import logging
+from asyncio import CancelledError
+from base64 import b64encode
+from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
+from os import getenv
+from threading import RLock
+from time import monotonic, time_ns
+from uuid import uuid4
+
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langgraph.errors import GraphInterrupt
+from langgraph.types import Command, Interrupt
+from opentelemetry import trace
+from opentelemetry._logs import Logger, SeverityNumber
+from opentelemetry.context import Context
+from pydantic import BaseModel
+
+from harness._internal import SUBAGENT_RUN_METADATA_KEY
+from harness.usage import TokenUsageCallbackHandler
+
+_LOGGER = logging.getLogger(__name__)
+_SCOPE = "agent-harness"
+_SENSITIVE_KEYS = {
+    "apikey",
+    "authorization",
+    "proxyauthorization",
+    "cookie",
+    "setcookie",
+    "password",
+    "secret",
+    "secretkey",
+    "clientsecret",
+    "accesstoken",
+    "refreshtoken",
+    "privatekey",
+    "credentials",
+    "subscriptionkey",
+    "xapikey",
+    "token",
+}
+
+
+def _langfuse_trace_options():
+    base_url = getenv("LANGFUSE_BASE_URL") or getenv("LANGFUSE_HOST")
+    public_key = getenv("LANGFUSE_PUBLIC_KEY")
+    secret_key = getenv("LANGFUSE_SECRET_KEY")
+    if not (base_url or public_key or secret_key):
+        return {}
+    if not (base_url and public_key and secret_key):
+        _LOGGER.warning(
+            "Langfuse trace export requires LANGFUSE_BASE_URL (or LANGFUSE_HOST), "
+            "LANGFUSE_PUBLIC_KEY, and LANGFUSE_SECRET_KEY"
+        )
+        return {}
+    credentials = b64encode(f"{public_key}:{secret_key}".encode()).decode("ascii")
+    return {
+        "endpoint": f"{base_url.rstrip('/')}/api/public/otel/v1/traces",
+        "headers": {
+            "Authorization": f"Basic {credentials}",
+            "x-langfuse-ingestion-version": "4",
+        },
+    }
+
+
+@contextmanager
+def open_otlp_telemetry(*, export_traces=True, export_logs=True):
+    """Configure OTLP/HTTP exporters, with optional direct Langfuse traces."""
+    if getenv("OTEL_SDK_DISABLED", "").lower() == "true":
+        yield None
+        return
+
+    endpoint = getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    traces_endpoint = getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or endpoint
+    logs_endpoint = getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") or endpoint
+    export_traces = export_traces and getenv("OTEL_TRACES_EXPORTER") != "none"
+    export_logs = export_logs and getenv("OTEL_LOGS_EXPORTER") != "none"
+    langfuse = (
+        _langfuse_trace_options() if export_traces and not traces_endpoint else {}
+    )
+    export_traces = export_traces and bool(traces_endpoint or langfuse)
+    export_logs = export_logs and bool(logs_endpoint)
+    if not (export_traces or export_logs):
+        yield None
+        return
+
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+    resource = Resource.create()
+    if resource.attributes["service.name"].startswith("unknown_service"):
+        resource = resource.merge(Resource({"service.name": _SCOPE}))
+
+    with ExitStack() as stack:
+        tp = TracerProvider(resource=resource, shutdown_on_exit=False)
+        stack.callback(tp.shutdown)
+        lp = LoggerProvider(resource=resource, shutdown_on_exit=False)
+        stack.callback(lp.shutdown)
+        for enabled, signal, options, exporter, processor, add in (
+            (
+                export_traces,
+                "TRACES",
+                langfuse,
+                OTLPSpanExporter,
+                BatchSpanProcessor,
+                tp.add_span_processor,
+            ),
+            (
+                export_logs,
+                "LOGS",
+                {},
+                OTLPLogExporter,
+                BatchLogRecordProcessor,
+                lp.add_log_record_processor,
+            ),
+        ):
+            if not enabled:
+                continue
+            protocol = getenv(f"OTEL_EXPORTER_OTLP_{signal}_PROTOCOL") or getenv(
+                "OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"
+            )
+            if not options and protocol != "http/protobuf":
+                _LOGGER.warning(
+                    "Harness OTLP %s exporter requires http/protobuf", signal.lower()
+                )
+                continue
+            try:
+                add(processor(exporter(**options)))
+            except Exception as error:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Harness OTLP %s exporter setup failed (%s)",
+                    signal.lower(),
+                    type(error).__name__,
+                )
+        yield tp.get_tracer(_SCOPE), lp.get_logger(_SCOPE) if export_logs else None
+
+
+def _payload(value):
+    if isinstance(value, Interrupt):
+        return {"id": value.id, "value": _payload(value.value)}
+    if isinstance(value, Command):
+        return {
+            "resume": _payload(value.resume),
+            "update": _payload(value.update),
+            "goto": _payload(value.goto),
+        }
+    if isinstance(value, BaseMessage):
+        message = {
+            "role": value.type,
+            "content": value.content,
+            "id": value.id,
+            "name": value.name,
+        }
+        if isinstance(value, AIMessage):
+            message.update(
+                tool_calls=value.tool_calls,
+                invalid_tool_calls=[
+                    {**call, "args": _redact_json(call.get("args"))}
+                    for call in value.invalid_tool_calls
+                ],
+            )
+        if isinstance(value, ToolMessage):
+            message.update(
+                content=_redact_json(value.content),
+                tool_call_id=value.tool_call_id,
+                status=value.status,
+                artifact=value.artifact,
+            )
+        return _payload(message)
+    if isinstance(value, Mapping):
+        return {
+            key: _payload(item)
+            for key, item in value.items()
+            if isinstance(key, str) and not _sensitive_key(key)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_payload(item) for item in value]
+    if isinstance(value, BaseModel):
+        return _payload(value.model_dump())
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return {"omitted_type": type(value).__name__}
+
+
+def _sensitive_key(key: str) -> bool:
+    normalized = key.lower().replace("_", "").replace("-", "")
+    return normalized in _SENSITIVE_KEYS or normalized.endswith(
+        ("apikey", "password", "secretkey")
+    )
+
+
+def _redact_json(value):
+    if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return value
+        redacted = _payload(parsed)
+        if redacted != parsed:
+            return json.dumps(redacted, ensure_ascii=False)
+    return value
+
+
+def _content(span, part, value):
+    if not span.is_recording():
+        return
+    try:
+        encoded = json.dumps(_payload(value), ensure_ascii=False)
+    except Exception as error:  # noqa: BLE001
+        span.set_attribute(f"harness.payload.{part}.status", "error")
+        _LOGGER.warning("Telemetry payload capture failed (%s)", type(error).__name__)
+    else:
+        span.set_attribute(f"langfuse.observation.{part}", encoded)
+
+
+def _outcome(error):
+    if error is None:
+        return "ok"
+    if isinstance(error, (CancelledError, GeneratorExit)):
+        return "cancelled"
+    if isinstance(error, GraphInterrupt):
+        return "interrupted"
+    return "error"
+
+
+def _stamp(span, outcome, error=None):
+    span.set_attribute("harness.outcome", outcome)
+    span.set_attribute("langfuse.observation.metadata.outcome", outcome)
+    if outcome == "error":
+        if error is not None:
+            span.set_attribute("error.type", type(error).__name__)
+        span.set_attribute("langfuse.observation.level", "ERROR")
+        span.set_status(trace.StatusCode.ERROR)
+
+
+class ExecutionTelemetry(BaseCallbackHandler):
+    """Resolve LangChain callback ancestry without leaving active spans at a yield."""
+
+    run_inline = True
+
+    def __init__(
+        self, tracer: trace.Tracer, logger: Logger | None, name, inputs, config
+    ):
+        self._tracer = tracer
+        self._logger = logger
+        self._name = name
+        self._started = monotonic()
+        self._lock = RLock()
+        self._steps = {}
+        self._parents = {}
+        self._tool_runs = set()
+        self._partial = {}
+        self._counts = {"model_calls": 0, "tool_calls": 0}
+        self._interrupts = {}
+        self._tool_errors = {}
+        self._output = None
+        self._usage = TokenUsageCallbackHandler()
+        self.callback_id = config.get("run_id") or uuid4()
+        ids = {"run_id": str(uuid4())}
+        configurable = config.get("configurable", {})
+        thread = configurable.get("thread_id")
+        if thread is not None:
+            ids["thread_id"] = str(thread)
+        ids["turn_id"] = str(configurable.get("harness_turn_id") or uuid4())
+        self._attributes = {
+            **{f"harness.{key.replace('_', '.')}": value for key, value in ids.items()},
+            **{f"langfuse.trace.metadata.{key}": value for key, value in ids.items()},
+        }
+        if thread is not None:
+            self._attributes["langfuse.session.id"] = str(thread)
+        if request_id := configurable.get("harness_request_id"):
+            self._attributes["harness.request.id"] = str(request_id)
+        upstream = trace.get_current_span().get_span_context()
+        self._root = tracer.start_span(
+            "harness.agent.run",
+            context=Context(),
+            attributes=self._span_attributes("agent", name),
+            links=[trace.Link(upstream)] if upstream.is_valid else None,
+        )
+        _content(self._root, "input", {"action": "retry"} if inputs is None else inputs)
+        self._event(self._root, "harness.run.started")
+        if isinstance(inputs, Command) and inputs.resume is not None:
+            for interrupt_id in (
+                inputs.resume if isinstance(inputs.resume, dict) else [None]
+            ):
+                attrs = {"harness.interrupt.id": interrupt_id} if interrupt_id else {}
+                self._event(self._root, "harness.interrupt.resumed", **attrs)
+
+    def _span_attributes(self, kind, agent_name):
+        return {
+            **self._attributes,
+            "harness.agent.name": agent_name,
+            "langfuse.observation.metadata.agent_name": agent_name,
+            "langfuse.observation.type": kind,
+        }
+
+    def _event(self, span, event, *, severity=SeverityNumber.INFO, **attrs):
+        if self._logger is None:
+            return
+        try:
+            self._logger.emit(
+                timestamp=time_ns(),
+                context=trace.set_span_in_context(span),
+                event_name=event,
+                body=event,
+                severity_number=severity,
+                severity_text=severity.name,
+                attributes={
+                    **self._attributes,
+                    "harness.agent.name": self._name,
+                    **attrs,
+                },
+            )
+        except Exception as error:  # noqa: BLE001
+            _LOGGER.warning("Telemetry log capture failed (%s)", type(error).__name__)
+
+    def _start(self, name, kind, run_id, parent_id, metadata, inputs, **attrs):
+        agent = (metadata or {}).get("lc_agent_name") or self._name
+        cursor = parent_id
+        while cursor is not None and cursor not in self._steps:
+            cursor = self._parents.get(cursor)
+        parent = self._steps[cursor] if cursor is not None else self._root
+        span = self._tracer.start_span(
+            name,
+            context=trace.set_span_in_context(parent, Context()),
+            attributes={
+                **self._span_attributes(kind, agent),
+                "langchain.run_id": str(run_id),
+                **({"langchain.parent_run_id": str(parent_id)} if parent_id else {}),
+                **attrs,
+            },
+        )
+        self._steps[run_id] = span
+        self._parents[run_id] = parent_id
+        _content(span, "input", inputs)
+        return span
+
+    def _end(self, run_id, output=None, error=None, outcome=None):
+        span = self._steps.pop(run_id, None)
+        if span is None:
+            return
+        outcome = outcome or _outcome(error)
+        _stamp(span, outcome, error)
+        if output is not None:
+            _content(span, "output", output)
+        if outcome == "error":
+            self._event(
+                span,
+                "harness.step.failed",
+                severity=SeverityNumber.WARN,
+                **{
+                    "harness.outcome": outcome,
+                    "harness.agent.name": span.attributes.get(
+                        "harness.agent.name", self._name
+                    )
+                    if hasattr(span, "attributes")
+                    else self._name,
+                    **({"error.type": type(error).__name__} if error else {}),
+                },
+            )
+        span.end()
+
+    def on_chain_start(
+        self, serialized, inputs, *, run_id, parent_run_id=None, metadata=None, **kwargs
+    ):
+        self._usage.on_chain_start(
+            serialized,
+            inputs,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            metadata=metadata,
+        )
+        with self._lock:
+            self._parents[run_id] = parent_run_id
+            if parent_run_id in self._tool_runs and (metadata or {}).get(
+                SUBAGENT_RUN_METADATA_KEY
+            ):
+                self._start(
+                    "harness.agent.delegate",
+                    "agent",
+                    run_id,
+                    parent_run_id,
+                    metadata,
+                    inputs,
+                )
+
+    def on_chain_end(self, outputs, *, run_id, **kwargs):
+        self._usage.on_chain_end(run_id=run_id)
+        with self._lock:
+            if run_id == self.callback_id:
+                self._output = outputs
+            else:
+                self._end(run_id, self._result(outputs))
+
+    def on_chain_error(self, error, *, run_id, **kwargs):
+        self._usage.on_chain_error(run_id=run_id)
+        with self._lock:
+            self._end(run_id, error=error)
+
+    def on_tool_start(
+        self,
+        serialized,
+        input_str,
+        *,
+        run_id,
+        parent_run_id=None,
+        metadata=None,
+        inputs=None,
+        tool_call_id=None,
+        **kwargs,
+    ):
+        self._usage.on_tool_start(
+            serialized, input_str, run_id=run_id, metadata=metadata
+        )
+        name = serialized["name"]
+        with self._lock:
+            self._tool_runs.add(run_id)
+            self._counts["tool_calls"] += 1
+            self._start(
+                "harness.tool.call",
+                "tool",
+                run_id,
+                parent_run_id,
+                metadata,
+                input_str if inputs is None else inputs,
+                **{
+                    "gen_ai.tool.name": name,
+                    "langfuse.observation.metadata.tool_name": name,
+                    **({"gen_ai.tool.call.id": tool_call_id} if tool_call_id else {}),
+                },
+            )
+
+    def on_tool_end(self, output, *, run_id, **kwargs):
+        self._usage.on_tool_end(run_id=run_id)
+        with self._lock:
+            self._end(
+                run_id,
+                output,
+                outcome="error"
+                if isinstance(output, ToolMessage) and output.status == "error"
+                else "ok",
+            )
+
+    def on_tool_error(self, error, *, run_id, **kwargs):
+        self._usage.on_tool_error(run_id=run_id)
+        with self._lock:
+            self._end(run_id, error=error)
+
+    def on_chat_model_start(
+        self,
+        serialized,
+        messages,
+        *,
+        run_id,
+        parent_run_id=None,
+        metadata=None,
+        **kwargs,
+    ):
+        self._usage.on_chat_model_start(
+            serialized,
+            messages,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            metadata=metadata,
+        )
+        metadata = metadata or {}
+        attrs = {"gen_ai.operation.name": "chat"}
+        if model := metadata.get("ls_model_name"):
+            attrs.update(
+                {
+                    "gen_ai.request.model": model,
+                    "langfuse.observation.model.name": model,
+                }
+            )
+        if provider := metadata.get("ls_provider"):
+            attrs["gen_ai.provider.name"] = provider
+        if metadata.get("lc_source") == "summarization":
+            attrs["harness.llm.purpose"] = "summarization"
+        with self._lock:
+            self._counts["model_calls"] += 1
+            self._start(
+                "gen_ai.chat",
+                "generation",
+                run_id,
+                parent_run_id,
+                metadata,
+                messages[0] if len(messages) == 1 else messages,
+                **attrs,
+            )
+
+    def on_llm_new_token(self, token, *, run_id, chunk=None, **kwargs):
+        self._usage.on_llm_new_token(token, run_id=run_id, chunk=chunk)
+        with self._lock:
+            if run_id in self._steps:
+                value = getattr(chunk, "message", token)
+                self._partial.setdefault(run_id, []).append(value)
+
+    def on_stream_event(self, event, *, run_id, **kwargs):
+        if event.get("event") not in {"content-block-start", "content-block-delta"}:
+            return
+        with self._lock:
+            if run_id in self._steps:
+                self._partial.setdefault(run_id, []).append(event)
+
+    def on_llm_end(self, response, *, run_id, **kwargs):
+        self._usage.on_llm_end(response, run_id=run_id)
+        self._finish_model(run_id, response)
+
+    def on_llm_error(self, error, *, run_id, response=None, **kwargs):
+        self._usage.on_llm_error(error, run_id=run_id, response=response)
+        self._finish_model(run_id, response, error)
+
+    def _finish_model(self, run_id, response, error=None, outcome=None):
+        with self._lock:
+            span = self._steps.get(run_id)
+            if span is not None and (call := self._usage.get_call(run_id)) is not None:
+                span.set_attributes(
+                    {
+                        "harness.llm.cache_hit": call.cache_hit,
+                        "harness.llm.caller": call.caller,
+                    }
+                )
+                if call.response_model:
+                    span.set_attribute("gen_ai.response.model", call.response_model)
+                    if not call.request_model:
+                        span.set_attribute(
+                            "langfuse.observation.model.name", call.response_model
+                        )
+                if call.usage:
+                    counts = {
+                        key: call.usage[f"{key}_tokens"]
+                        for key in ("input", "output", "total")
+                    }
+                    span.set_attributes(
+                        {
+                            f"gen_ai.usage.{key}_tokens": count
+                            for key, count in counts.items()
+                        }
+                    )
+                    span.set_attribute(
+                        "langfuse.observation.usage_details", json.dumps(counts)
+                    )
+            partial = self._partial.pop(run_id, [])
+            outputs = (
+                [
+                    getattr(item, "message", item.text)
+                    for group in response.generations
+                    for item in group
+                ]
+                if response
+                else []
+            )
+            output = outputs or (
+                {"partial": True, "chunks": partial} if partial else None
+            )
+            self._end(run_id, output, error, outcome)
+
+    def observe_update(self, data):
+        if not isinstance(data, Mapping):
+            return
+        for item in data.get("__interrupt__", ()):
+            if item.id not in self._interrupts:
+                self._interrupts[item.id] = item
+                self._event(
+                    self._root,
+                    "harness.interrupt.raised",
+                    **{"harness.interrupt.id": item.id},
+                )
+        for update in data.values():
+            if isinstance(update, Command):
+                update = update.update
+            if not isinstance(update, Mapping):
+                continue
+            messages = update.get("messages", ())
+            if isinstance(messages, BaseMessage):
+                messages = (messages,)
+            if not isinstance(messages, (list, tuple)):
+                continue
+            for message in messages:
+                if not isinstance(message, ToolMessage) or message.status != "error":
+                    continue
+                if message.tool_call_id in self._tool_errors:
+                    continue
+                self._tool_errors[message.tool_call_id] = message
+                attrs = {"gen_ai.tool.call.id": message.tool_call_id}
+                if message.name:
+                    attrs["gen_ai.tool.name"] = message.name
+                limit = message.response_metadata.get("call_limit")
+                if isinstance(limit, dict) and {"dimension", "limit"} <= limit.keys():
+                    attrs.update(
+                        {
+                            "harness.limit.dimension": limit["dimension"],
+                            "harness.limit.value": limit["limit"],
+                        }
+                    )
+                    self._event(
+                        self._root,
+                        "harness.limit.blocked",
+                        severity=SeverityNumber.WARN,
+                        **attrs,
+                    )
+                else:
+                    self._event(
+                        self._root,
+                        "harness.tool.error_result",
+                        severity=SeverityNumber.WARN,
+                        **attrs,
+                    )
+
+    @staticmethod
+    def _result(outputs):
+        if not isinstance(outputs, Mapping):
+            return outputs
+        messages = outputs.get("messages", ())
+        return {
+            **({"message": messages[-1]} if messages else {}),
+            **(
+                {"structured_response": outputs["structured_response"]}
+                if "structured_response" in outputs
+                else {}
+            ),
+        }
+
+    def finish(self, error=None):
+        with self._lock:
+            self._usage.__exit__(type(error) if error else None, error, None)
+            outcome = _outcome(error)
+            if outcome == "ok" and self._interrupts:
+                outcome = "interrupted"
+            usage = self._usage.report()
+            for run_id in tuple(self._steps)[::-1]:
+                self._finish_model(
+                    run_id,
+                    None,
+                    error,
+                    "cancelled" if outcome == "cancelled" else "incomplete",
+                )
+            result = self._result(self._output)
+            if self._interrupts:
+                result = {
+                    "result": result,
+                    "interrupts": list(self._interrupts.values()),
+                }
+            if error is not None:
+                result = {"result": result, "error_type": type(error).__name__}
+            if self._tool_errors:
+                if not isinstance(result, dict):
+                    result = {"result": result}
+                result["tool_errors"] = list(self._tool_errors.values())
+            _content(self._root, "output", result)
+            _stamp(self._root, outcome, error)
+            attrs = {
+                "harness.outcome": outcome,
+                "harness.duration_ms": (monotonic() - self._started) * 1000,
+                **{f"harness.{key}": count for key, count in self._counts.items()},
+            }
+            if usage.reported_calls:
+                attrs.update(
+                    {
+                        f"gen_ai.usage.{key}": usage.total[key]
+                        for key in ("input_tokens", "output_tokens")
+                    }
+                )
+            self._event(
+                self._root,
+                "harness.run.finished",
+                severity=SeverityNumber.ERROR
+                if outcome == "error"
+                else SeverityNumber.INFO,
+                **attrs,
+            )
+            self._root.end()

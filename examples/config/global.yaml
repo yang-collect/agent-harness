@@ -1,0 +1,24 @@
+models:
+  default:
+    protocol: openai-chat-completions
+    model: gpt-4.1-mini
+    api_key_env: OPENAI_API_KEY
+    timeout: 30
+    max_retries: 2
+
+cloud:
+  prompt:
+    enabled: false
+    base_url: http://127.0.0.1:8848/nacos
+    username: nacos
+    password_env: NACOS_PASSWORD
+  skills:
+    enabled: false
+    base_url: http://127.0.0.1:8848/nacos
+    username: nacos
+    password_env: NACOS_PASSWORD
+
+subagents:
+  editor:
+    description: Review a release draft for clarity and completeness.
+    config: editor.yaml
