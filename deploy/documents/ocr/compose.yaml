@@ -1,0 +1,36 @@
+name: harness-document-ocr
+
+services:
+  paddleocr:
+    image: harness-paddleocr:3.4.0
+    build:
+      context: .
+      dockerfile: Dockerfile.paddle
+    environment:
+      PADDLE_PDX_MODEL_SOURCE: BOS
+      OCR_CPU_THREADS: ${OCR_CPU_THREADS:-4}
+    ports:
+      - "127.0.0.1:${PADDLEOCR_PORT:-18080}:8080"
+    volumes:
+      - paddle-models:/root/.paddlex
+
+  oxr:
+    profiles: [oxr]
+    image: harness-oxr:1.0
+    build:
+      context: https://github.com/SoMarkAI/OXR.git#b2ee4ac12ed220bf7fefa74951babf0d3b05e766
+      dockerfile: docker/Dockerfile.allinone
+    gpus: all
+    ipc: host
+    ports:
+      - "127.0.0.1:${OXR_PORT:-18081}:8000"
+    volumes:
+      - type: bind
+        source: ${OXR_MODEL_DIR:-./models/OXR-1.0}
+        target: /models/oxr-model
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  paddle-models:

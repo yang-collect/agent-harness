@@ -1,0 +1,22 @@
+name: harness-documents
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: harness_documents
+      POSTGRES_DB: harness_documents
+      POSTGRES_PASSWORD: ${HARNESS_DOCUMENTS_PASSWORD:?Run sh init-env.sh}
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, "127.0.0.1", -U, harness_documents, -d, harness_documents]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  postgres-data:
