@@ -9,7 +9,12 @@ from io import BytesIO
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
-from .parsing import MarkdownBuilder, PdfOcrBlock, _add_retained_table, _pdf
+from .parsing import (
+    MarkdownBuilder,
+    PdfOcrBlock,
+    add_retained_table,
+    parse_pdf,
+)
 from .types import Asset, OcrLine, Parsed, Parser, PipelineError, Snapshot
 
 _IMAGES = frozenset({"png", "jpg", "webp", "bmp"})
@@ -147,13 +152,25 @@ def _read_pages(snapshot: Snapshot, pages: list[dict]) -> Parsed:
                         if is_pdf:
                             import pymupdf
 
-                            source = stack.enter_context(
-                                pymupdf.open(stream=snapshot.data, filetype="pdf")
-                            )
+                            try:
+                                source = stack.enter_context(
+                                    pymupdf.open(stream=snapshot.data, filetype="pdf")
+                                )
+                            except pymupdf.FileDataError as error:
+                                raise PipelineError(
+                                    "source_invalid",
+                                    "PDF document could not be opened",
+                                ) from error
                         else:
-                            source = stack.enter_context(
-                                Image.open(BytesIO(snapshot.data))
-                            )
+                            try:
+                                source = stack.enter_context(
+                                    Image.open(BytesIO(snapshot.data))
+                                )
+                            except OSError as error:
+                                raise PipelineError(
+                                    "source_invalid",
+                                    "Image document could not be opened",
+                                ) from error
                     if image is None:
                         if is_pdf:
                             original_page = source[page_num - 1]
@@ -191,7 +208,7 @@ def _read_pages(snapshot: Snapshot, pages: list[dict]) -> Parsed:
                     if label == "table":
                         locator["table"] = index
                         if "<tr" in content.casefold():
-                            _add_retained_table(
+                            add_retained_table(
                                 content,
                                 builder,
                                 lambda row, location=locator: {**location, "row": row},
@@ -267,7 +284,7 @@ def paddleocr_hybrid_parser(url: str, *, timeout: float = 90) -> Parser:
             ) from error
 
     def read(snapshot: Snapshot) -> Parsed:
-        return _pdf(snapshot, recognize_page=recognize_page)
+        return parse_pdf(snapshot, recognize_page=recognize_page)
 
     return Parser("pdf-hybrid", "1", frozenset({"pdf"}), read, default=False)
 

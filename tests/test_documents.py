@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from os import getenv
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -46,10 +46,21 @@ from harness.documents.parsing import (
     EvidenceResolver,
     _pdf_needs_ocr,
     builtin_parsers,
+    decode,
     normalize,
     pdf_page_kind,
 )
-from harness.documents.schema import documents, task_outputs, tasks
+from harness.documents.schema import (
+    attempts,
+    chunks,
+    documents,
+    generations,
+    index_items,
+    lexical_items,
+    retired_index_generations,
+    task_outputs,
+    tasks,
+)
 from harness.documents.store import postgres_engine
 from server.app import create_app
 from server.chat_messages import ChatAttachment, chat_attachment_message
@@ -123,6 +134,8 @@ class LeasingPipeline(DocumentPipeline):
 
 class ExactIndex:
     max_tokens = 10_000
+    # 数据保存在进程内存中,位于数据库之外,退役清理按外部适配器处理。
+    external_state = True
 
     def __init__(self):
         self.items = {}
@@ -384,6 +397,48 @@ class ChunkingTests(unittest.TestCase):
             (0.09, 0, "text"),
         ):
             self.assertEqual(pdf_page_kind(ratio, length), expected)
+
+    def test_decode_recovers_gb18030_chinese_before_cp1252_fallback(self):
+        text = "采购手册：第 1 章 设备清单\n附录 A 备件与耗材"
+        self.assertEqual(decode(text.encode("gb18030")), text)
+        # 西文在 gb18030 严格解码下失败(E9 后跟空格不是合法字节对),回退 cp1252。
+        latin = "Café menu – naïve résumé"
+        self.assertEqual(decode(latin.encode("cp1252")), latin)
+
+    def test_docx_localized_heading_styles_map_to_levels(self):
+        from docx import Document
+        from docx.enum.style import WD_STYLE_TYPE
+
+        parser = next(p for p in builtin_parsers() if p.name == "office")
+        document = Document()
+        # 中文模板的本地化样式名("标题 1")。
+        style = document.styles.add_style("标题 1", WD_STYLE_TYPE.PARAGRAPH)
+        document.add_paragraph("设备清单", style=style)
+        # 中文 Word 会把内置标题的样式名存为小写英文("heading 2")。
+        document.styles["Heading 2"].name = "heading 2"
+        document.add_paragraph("备件与耗材", style=document.styles["heading 2"])
+        buffer = io.BytesIO()
+        document.save(buffer)
+        parsed = parser.read(Snapshot(1, "external", "docx", buffer.getvalue()))
+        self.assertIn("# 设备清单", parsed.markdown)
+        self.assertIn("## 备件与耗材", parsed.markdown)
+
+    def test_generated_scanned_pages_get_a_higher_asset_limit(self):
+        scanned = Parsed(
+            "![Page 1](asset://page-1)",
+            (Asset("page-1", b"x" * 600, "image/png", "scanned_page"),),
+        )
+        normalized = normalize(
+            scanned, Snapshot(1, "external", "pdf", b""), unexpected_fetch, 500, 1000
+        )
+        self.assertEqual(normalized.assets[0].key, "page-1")
+        extracted = Parsed(
+            "![Fig](asset://fig-1)", (Asset("fig-1", b"x" * 600, "image/png"),)
+        )
+        with self.assertRaisesRegex(PipelineError, "byte limit"):
+            normalize(
+                extracted, Snapshot(1, "external", "pdf", b""), unexpected_fetch, 500
+            )
 
 
 class PipelineTests(unittest.TestCase):
@@ -975,10 +1030,18 @@ class PipelineTests(unittest.TestCase):
             pipeline.read_generation(scope, doc)["generation"], generation
         )
         self.assertEqual(
-            pipeline.read_generation(scope, doc, generation, include_details=False)[
-                "image_ocr"
-            ],
+            pipeline.read_preview(scope, doc, generation)["image_ocr"],
             expected,
+        )
+        client = document_client(self, pipeline)
+        preview = client.get(
+            f"/api/documents/local/default/{doc}/preview",
+            params={"generation": generation},
+        )
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview.json()["image_ocr"], expected)
+        self.assertEqual(
+            client.get(preview.json()["assets"][0]["url"]).content, b"first"
         )
         attachment = ChatAttachment(document_id=doc, generation=generation)
         with patch(
@@ -989,6 +1052,92 @@ class PipelineTests(unittest.TestCase):
         self.assertIn(expected[0], message.text)
         self.assertNotIn(expected[1], message.text)
         self.assertEqual([chunk["body"] for chunk in observed], expected)
+
+    def test_read_attachment_text_limits_database_projection(self):
+        pipeline = self.pipeline
+        document = pipeline.submit(
+            self.scope,
+            Source("manual", "Initial"),
+            "Historical title",
+            request_key="first",
+        )["document_id"]
+        pipeline.run_once("main")
+        generation = pipeline.get_status(self.scope, document)["active_generation"]
+        pipeline.reprocess(self.scope, document, request_key="current")
+        pipeline.run_once("main")
+        padding = "\u2003\x1c\u00a0\n"
+        markdown = "😀正文" * 20_000
+        expected = markdown + "\n\n😀first\n\nsecond"
+        with pipeline.store.transaction() as conn:
+            conn.execute(
+                generations.update()
+                .where(generations.c.id == generation)
+                .values(markdown=padding + markdown + padding)
+            )
+            for seq, body in enumerate(("second", padding, "😀first")):
+                conn.execute(
+                    chunks.insert().values(
+                        id=f"{generation}/ocr-{seq}",
+                        generation=generation,
+                        kind="image_ocr",
+                        seq=seq,
+                        span_start=30 - 10 * seq,
+                        heading_path="[]",
+                        evidence="[]",
+                        body=padding + body + padding,
+                        committed_at=self.tick,
+                    )
+                )
+
+        queries = []
+
+        def record(_conn, _cursor, statement, parameters, _context, _many):
+            queries.append((statement, parameters))
+
+        event.listen(pipeline.store.engine, "before_cursor_execute", record)
+        try:
+            result = getattr(pipeline, "read_attachment_text", None)
+            self.assertIsNotNone(
+                result, "Attachment reads need a bounded database interface"
+            )
+            read = result(self.scope, document, generation, max_chars=7)
+        finally:
+            event.remove(pipeline.store.engine, "before_cursor_execute", record)
+        self.assertEqual(
+            (read.title, read.text, read.truncated),
+            ("Historical title", expected[:7], True),
+        )
+        with pipeline.store.transaction(write=False) as conn:
+            projections = [
+                conn.exec_driver_sql(statement, parameters).all()
+                for statement, parameters in queries
+                if statement.lstrip().startswith(("SELECT", "WITH"))
+            ]
+        self.assertEqual(
+            projections,
+            [[(generation, "Historical title")], [(expected[:8],)]],
+        )
+        for limit in (
+            0,
+            len(markdown),
+            len(markdown) + 1,
+            len(markdown) + 2,
+            len(markdown) + 3,
+            len(expected),
+            len(expected) + 1,
+        ):
+            with self.subTest(limit=limit):
+                read = pipeline.read_attachment_text(
+                    self.scope, document, generation, max_chars=limit
+                )
+                self.assertEqual(
+                    (read.title, read.text, read.truncated),
+                    ("Historical title", expected[:limit], limit < len(expected)),
+                )
+        for scope, version in ((self.other, generation), (self.scope, "missing")):
+            with self.assertRaises(PipelineError) as caught:
+                pipeline.read_attachment_text(scope, document, version, max_chars=0)
+            self.assertEqual(caught.exception.code, "not_found")
 
     def test_saved_structured_image_ocr_is_recovered_after_lease_expiry(self):
         indexed, release = threading.Event(), threading.Event()
@@ -1116,6 +1265,298 @@ class PipelineTests(unittest.TestCase):
                 "finalizing",
             )
         self.assertTrue(worker.run_once("main"))
+
+    def test_replacing_generation_retires_search_entries_but_preserves_evidence(self):
+        pipeline, _ = postgres_pipeline(
+            self, clock=self.clock, adapters=Adapters(summary=lambda _: "Saved summary")
+        )
+        source = {"connector_id": "catalog", "external_id": "handbook"}
+        document = pipeline.submit(
+            self.scope,
+            Source("external", "Copper handbook", "md", **source),
+            "Old",
+            request_key="old",
+        )["document_id"]
+        while pipeline.run_once():
+            pass
+        old = pipeline.read_generation(self.scope, document)
+        generation = old["generation"]
+        hit = pipeline.search(self.scope, "Copper")[0]
+        pipeline.submit(
+            self.scope,
+            Source("external", "Zinc handbook", "md", **source),
+            "New",
+            {"tasks": {"retry_delay_seconds": []}},
+            "new",
+        )
+        with patch.object(pipeline.index, "verify", return_value=False):
+            self.assertTrue(pipeline.run_once("main"))
+        self.assertEqual(pipeline.search(self.scope, "Copper"), [hit])
+        self.assertFalse(pipeline.search(self.scope, "Zinc"))
+        self.assertTrue(pipeline.run_once("main"))
+        self.assertTrue(pipeline.search(self.scope, "Zinc"))
+        self.assertFalse(pipeline.search(self.scope, "Copper"))
+
+        peer, _ = postgres_pipeline(
+            self, schema=pipeline.store.schema, clock=self.clock
+        )
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            for future in (
+                executor.submit(pipeline.worker.cleanup),
+                executor.submit(peer.worker.cleanup),
+            ):
+                future.result(timeout=5)
+        with pipeline.store.transaction(write=False) as conn:
+            self.assertEqual(
+                conn.scalars(
+                    select(index_items.c.id).where(
+                        index_items.c.generation == generation
+                    )
+                ).all(),
+                [],
+            )
+            self.assertIsNone(
+                conn.scalar(
+                    select(lexical_items.c.id).where(
+                        lexical_items.c.id == hit["chunk_id"]
+                    )
+                )
+            )
+        self.assertEqual(
+            pipeline.read_generation(self.scope, document, generation), old
+        )
+        self.assertEqual(old["outputs"]["summary"], "Saved summary")
+        self.assertEqual(
+            pipeline.read_evidence(self.scope, hit["chunk_id"])["chunk"]["body"],
+            "Copper handbook",
+        )
+        self.assertEqual(
+            pipeline.read_original(self.scope, document, 1)["data"], b"Copper handbook"
+        )
+
+    def test_external_index_retirement_retries_delete_and_covers_late_write(self):
+        result = self.submit("Copper handbook", key="retire")
+        document = result["document_id"]
+        self.pipeline.run_once("main")
+        retired = self.pipeline.get_status(self.scope, document)["active_generation"]
+        item = next(iter(self.index.items.values()))
+        self.pipeline.reprocess(self.scope, document, request_key="replace")
+        self.pipeline.run_once("main")
+        delete = self.index.delete_generation
+
+        def delete_without_document_lock(generation):
+            with self.pipeline.store.transaction() as conn:
+                conn.execute(
+                    select(documents.c.id)
+                    .where(documents.c.id == document)
+                    .with_for_update(nowait=True)
+                )
+            delete(generation)
+
+        with patch.object(
+            self.index, "delete_generation", side_effect=TimeoutError
+        ) as failed:
+            self.pipeline.worker.cleanup()
+            failed.assert_called_once_with(retired)
+        self.assertIn(item.id, self.index.items)
+        self.assertNotIn(
+            item.id,
+            [hit["chunk_id"] for hit in self.pipeline.search(self.scope, "Copper")],
+        )
+        self.tick += 10
+        deleting, failed = threading.Event(), threading.Event()
+        peer = self.make_pipeline()
+
+        def concurrent_delete(generation):
+            if deleting.is_set():
+                raise TimeoutError
+            deleting.set()
+            self.assertTrue(failed.wait(5))
+            delete_without_document_lock(generation)
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.object(
+                self.index, "delete_generation", side_effect=concurrent_delete
+            ) as concurrent,
+        ):
+            successful = executor.submit(self.pipeline.worker.cleanup)
+            try:
+                self.assertTrue(deleting.wait(5))
+                peer.worker.cleanup()
+            finally:
+                failed.set()
+            successful.result(timeout=5)
+            self.assertEqual(concurrent.call_count, 2)
+        self.assertNotIn(item.id, self.index.items)
+        with self.pipeline.store.transaction(write=False) as conn:
+            self.assertIsNone(
+                conn.scalar(select(index_items.c.id).where(index_items.c.id == item.id))
+            )
+        self.index.upsert([item])
+        with patch.object(
+            self.index, "delete_generation", side_effect=delete_without_document_lock
+        ) as cleaned:
+            self.tick += 299
+            self.pipeline.worker.cleanup()
+            self.assertIn(item.id, self.index.items)
+            self.tick += 1
+            peer.worker.cleanup()
+            self.assertNotIn(item.id, self.index.items)
+            cleaned.assert_called_once_with(retired)
+        self.assertEqual(
+            self.pipeline.read_evidence(self.scope, item.chunk_id)["chunk"]["body"],
+            "Copper handbook",
+        )
+
+    def test_retirement_uses_custom_postgres_index_adapter_when_worker_has_one(self):
+        class MirroredIndex(PostgresIndex):
+            external_state = True
+            external = ExactIndex()
+
+            def upsert(self, items):
+                super().upsert(items)
+                self.external.upsert(items)
+
+            def delete_generation(self, generation):
+                self.external.delete_generation(generation)
+                super().delete_generation(generation)
+
+        index = MirroredIndex(self.pipeline.store)
+        pipeline, _ = postgres_pipeline(
+            self, schema=self.schema, index=index, clock=self.clock
+        )
+        document = pipeline.submit(
+            self.scope, Source("manual", "guide"), "Guide", request_key="old"
+        )["document_id"]
+        pipeline.run_once("main")
+        old_item = next(iter(index.external.items.values()))
+        pipeline.reprocess(self.scope, document, request_key="replacement")
+        pipeline.run_once("main")
+
+        reader, _ = postgres_pipeline(
+            self, schema=self.schema, index=None, clock=self.clock
+        )
+        reader.worker.cleanup()
+        with reader.store.transaction(write=False) as conn:
+            old_mapping = conn.scalar(
+                select(index_items.c.id).where(index_items.c.id == old_item.id)
+            )
+        pipeline.worker.cleanup()
+        self.assertNotIn(old_item.id, index.external.items)
+        self.assertEqual(old_mapping, old_item.id)
+
+    def test_unreadable_task_payload_is_settled_failed_after_limited_retries(self):
+        document = self.pipeline.submit(
+            self.scope, Source("manual", "Guide"), "Guide", request_key="guide"
+        )["document_id"]
+        with self.pipeline.store.transaction(write=False) as conn:
+            attempt_id = conn.scalar(
+                select(documents.c.current_attempt).where(documents.c.id == document)
+            )
+        with self.pipeline.store.transaction() as conn:
+            conn.execute(
+                attempts.update()
+                .where(attempts.c.id == attempt_id)
+                .values(effective_config="not-json")
+            )
+        # 三次认领内按固定间隔重排,第三次结算为失败,队列不被坏数据卡死。
+        for deliveries, state in ((1, "queued"), (2, "queued"), (3, "failed")):
+            self.tick += 1
+            self.pipeline.run_once()
+            with self.pipeline.store.transaction(write=False) as conn:
+                row = conn.execute(
+                    select(tasks.c.deliveries, tasks.c.state, tasks.c.error).where(
+                        tasks.c.key == "main"
+                    )
+                ).mappings().one()
+            self.assertEqual(row["deliveries"], deliveries)
+            self.assertEqual(row["state"], state)
+        self.assertEqual(json.loads(row["error"])["code"], "invalid_payload")
+        with self.pipeline.store.transaction(write=False) as conn:
+            attempt = conn.execute(
+                select(attempts.c.status, attempts.c.error).where(
+                    attempts.c.id == conn.scalar(
+                        select(documents.c.current_attempt).where(
+                            documents.c.id == document
+                        )
+                    )
+                )
+            ).mappings().one()
+        self.assertEqual(attempt["status"], "failed")
+        self.assertEqual(json.loads(attempt["error"])["code"], "invalid_payload")
+
+    def test_retired_external_index_record_is_removed_after_retention(self):
+        document = self.pipeline.submit(
+            self.scope, Source("manual", "Guide"), "Guide", request_key="old"
+        )["document_id"]
+        while self.pipeline.run_once():
+            pass
+        self.pipeline.reprocess(self.scope, document, request_key="replacement")
+        while self.pipeline.run_once():
+            pass
+        retired = retired_index_generations
+
+        def retired_rows():
+            with self.pipeline.store.transaction(write=False) as conn:
+                return conn.execute(
+                    select(retired.c.generation, retired.c.retired_at)
+                ).all()
+
+        rows = retired_rows()
+        self.assertEqual(len(rows), 1)
+        # 保留期内按清理间隔重复删除,记录保留。
+        self.tick = rows[0][1] + 300
+        self.pipeline.worker.cleanup()
+        self.assertEqual(len(retired_rows()), 1)
+        # 超过 24 小时保留期后移除记录,不再为该版本产生外部删除调用。
+        self.tick = rows[0][1] + 86400 + 300
+        self.pipeline.worker.cleanup()
+        self.assertEqual(retired_rows(), [])
+
+    def test_postgres_search_keeps_one_active_generation_during_retirement(self):
+        pipeline, _ = postgres_pipeline(self, clock=self.clock)
+        source = {"connector_id": "catalog", "external_id": "concurrent"}
+        document = pipeline.submit(
+            self.scope,
+            Source("external", "needle old", "md", **source),
+            "Old",
+            request_key="old",
+        )["document_id"]
+        pipeline.run_once("main")
+        old_hits = pipeline.search(self.scope, "needle")
+        search = pipeline.index.search
+        snapshot_taken, published = threading.Event(), threading.Event()
+
+        def slow_search(conn, scope, query, k):
+            conn.scalar(
+                select(documents.c.active_generation).where(documents.c.id == document)
+            )
+            snapshot_taken.set()
+            self.assertTrue(published.wait(5))
+            return search(conn, scope, query, k)
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.object(pipeline.index, "search", side_effect=slow_search),
+        ):
+            pending = executor.submit(pipeline.search, self.scope, "needle")
+            try:
+                self.assertTrue(snapshot_taken.wait(5))
+                pipeline.submit(
+                    self.scope,
+                    Source("external", "needle new", "md", **source),
+                    "New",
+                    request_key="new",
+                )
+                self.assertTrue(pipeline.run_once("main"))
+                pipeline.worker.cleanup()
+            finally:
+                published.set()
+            self.assertEqual(pending.result(timeout=5), old_hits)
+        new_hits = pipeline.search(self.scope, "needle")
+        self.assertEqual(len(new_hits), 1)
+        self.assertNotEqual(new_hits[0]["chunk_id"], old_hits[0]["chunk_id"])
 
     def test_parent_deduplication_and_offsets(self):
         result = self.submit(
@@ -1417,7 +1858,7 @@ class PipelineTests(unittest.TestCase):
         for action in ("supersede", "cancel", "takeover"):
             with self.subTest(action=action):
                 entered, release = threading.Event(), threading.Event()
-                reads = []
+                reads, leases = [], []
 
                 def parse(snapshot, reads=reads, entered=entered, release=release):
                     reads.append(snapshot.revision)
@@ -1434,7 +1875,17 @@ class PipelineTests(unittest.TestCase):
                     key=action, tasks={"lease_seconds": 1, "retry_delay_seconds": []}
                 )
                 document = result["document_id"]
-                worker = threading.Thread(target=self.pipeline.run_once, args=("main",))
+                execute_main = self.pipeline.worker._main
+
+                def capture_lease(lease, leases=leases, execute_main=execute_main):
+                    leases.append(lease)
+                    execute_main(lease)
+
+                def run(capture_lease=capture_lease):
+                    with patch.object(self.pipeline.worker, "_main", capture_lease):
+                        self.pipeline.run_once("main")
+
+                worker = threading.Thread(target=run)
                 worker.start()
                 try:
                     self.assertTrue(entered.wait(3))
@@ -1442,18 +1893,70 @@ class PipelineTests(unittest.TestCase):
                         parsers=self.pipeline.parsers.values()
                     )
                     if action == "supersede":
-                        replacement = competing.reprocess(
-                            self.scope, document, request_key="replacement"
+                        seen = []
+
+                        def before_insert(
+                            _conn,
+                            _cursor,
+                            _sql,
+                            _params,
+                            context,
+                            _many,
+                            seen=seen,
+                            document=document,
+                        ):
+                            statement = context.compiled.statement
+                            if statement.is_insert and statement.table is tasks:
+                                seen.append(
+                                    self.pipeline.get_status(self.scope, document)
+                                )
+
+                        event.listen(
+                            competing.store.engine,
+                            "before_cursor_execute",
+                            before_insert,
+                        )
+                        try:
+                            replacement = competing.reprocess(
+                                self.scope, document, request_key="replacement"
+                            )
+                        finally:
+                            event.remove(
+                                competing.store.engine,
+                                "before_cursor_execute",
+                                before_insert,
+                            )
+                        self.assertEqual(len(seen), 1)
+                        self.assertEqual(seen[0]["attempt_id"], result["attempt_id"])
+                        self.assertEqual(
+                            seen[0]["task_counts"], {"main": {"running": 1}}
                         )
                         pending = competing.get_status(self.scope, document)
-                        self.assertEqual(pending["attempt_id"], replacement["attempt_id"])
-                        self.assertEqual(pending["task_counts"], {"main": {"queued": 1}})
+                        self.assertEqual(
+                            pending["attempt_id"], replacement["attempt_id"]
+                        )
+                        self.assertEqual(
+                            pending["task_counts"], {"main": {"queued": 1}}
+                        )
                         self.assertTrue(competing.run_once("main"))
                     elif action == "cancel":
                         competing.cancel(self.scope, document, result["attempt_id"])
                     else:
                         self.tick += 2
                         self.assertTrue(competing.run_once("main"))
+                    stopped = Mock()
+                    stopped.wait.side_effect = [False, True]
+                    self.pipeline.worker._heartbeat(leases[0], stopped)
+                    stopped.wait.assert_called_once()
+                    self.pipeline.worker._fail(leases[0], TimeoutError())
+                    if action != "takeover":
+                        with self.pipeline.store.transaction(write=False) as conn:
+                            old = conn.execute(
+                                select(
+                                    tasks.c.state, tasks.c.lease_until, tasks.c.error
+                                ).where(tasks.c.attempt_id == result["attempt_id"])
+                            ).one()
+                        self.assertEqual(old, ("skipped", None, None))
                 finally:
                     release.set()
                     worker.join(5)
@@ -1702,25 +2205,50 @@ class PipelineTests(unittest.TestCase):
                 raise TimeoutError
             return Parsed("# Remote body")
 
-        parser = Parser("remote", "1", frozenset({"md"}), parse)
+        parser = Parser("remote", "1", frozenset({"md"}), parse, default=False)
         self.pipeline = self.make_pipeline(fetch=fetch, parsers=[parser])
-        source = dict(connector_id="catalog", external_id="item")
         document = self.pipeline.submit(
-            self.scope, Source("external", b"Previous body", "md", **source),
-            "Previous title", request_key="local",
+            self.scope,
+            Source("manual", "Previous body"),
+            "Previous title",
+            request_key="local",
         )["document_id"]
         self.pipeline.run_once("main")
         previous = self.pipeline.get_status(self.scope, document)["active_generation"]
-        self.pipeline.submit(
+        fresh = self.pipeline.reprocess(
             self.scope,
-            Source("external", format="md", url="https://example.org/note.md", **source),
-            "Remote title",
-            {"tasks": {"retry_delay_seconds": []}},
+            document,
+            {
+                "parser_rules": [{"format": "md", "parser": "remote"}],
+                "tasks": {"retry_delay_seconds": []},
+            },
             "remote",
         )
+        with self.pipeline.store.transaction() as conn:
+            conn.execute(
+                attempts.update()
+                .where(attempts.c.id == fresh["attempt_id"])
+                .values(
+                    source_revision=None,
+                    resolved_parser=None,
+                    remote_source=json.dumps(
+                        {
+                            "kind": "file_url",
+                            "format": "md",
+                            "url": "https://example.org/note.md",
+                        }
+                    ),
+                )
+            )
+            conn.execute(
+                documents.update()
+                .where(documents.c.id == document)
+                .values(latest_source_revision=None)
+            )
         self.pipeline.run_once("main")
         self.assertEqual(
-            self.pipeline.get_status(self.scope, document)["active_generation"], previous
+            self.pipeline.get_status(self.scope, document)["active_generation"],
+            previous,
         )
         self.assertEqual(
             self.pipeline.read_generation(self.scope, document)["markdown"],
@@ -1747,7 +2275,9 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(reads[0].revision, 2)
         current = self.pipeline.read_generation(self.scope, document)
         self.assertEqual(current["markdown"], "# Remote body")
-        self.assertEqual(current["metadata"]["parser"], {"name": "remote", "version": "1"})
+        self.assertEqual(
+            current["metadata"]["parser"], {"name": "remote", "version": "1"}
+        )
 
     def test_snapshot_is_persisted_and_parser_version_is_pinned(self):
         calls = []
@@ -2649,7 +3179,7 @@ class FormatAndHTTPTests(unittest.TestCase):
         self.assertEqual(client.get(path).json()["items"][0]["status"], "completed")
         version = f"{path}/{document}/generation"
         full = client.get(version).json()
-        preview = client.get(version, params={"include_details": "false"}).json()
+        preview = client.get(f"{path}/{document}/preview").json()
         self.assertEqual(preview["markdown"], full["markdown"])
         self.assertEqual(preview["image_ocr"], [])
         self.assertIn("chunks", full)
