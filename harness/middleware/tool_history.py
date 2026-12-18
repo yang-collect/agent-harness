@@ -8,7 +8,7 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from .token_estimation import estimate_message_tokens, estimate_request_input
-from .tool_output import _text_content, _truncate
+from .tool_output import text_content, truncate
 
 _OMITTED = "[Earlier tool output omitted]"
 _DEFAULT_EXCERPT_BYTES = 512
@@ -101,12 +101,12 @@ class ToolHistoryMiddleware(AgentMiddleware):
         if policy.action == "omit":
             content = _OMITTED
         else:
-            text = _text_content(result)
+            text = text_content(result)
             limit = policy.max_excerpt_bytes or _DEFAULT_EXCERPT_BYTES
             # 短结果保留原样，包括其中的结构化文本块。
             if len(text.encode("utf-8", errors="replace")) <= limit:
                 return None
-            content = _truncate(text, limit)
+            content = truncate(text, limit)
         return result.model_copy(update={"content": content})
 
 

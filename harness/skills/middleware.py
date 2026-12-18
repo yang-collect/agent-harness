@@ -30,6 +30,10 @@ class SkillsContext:
 class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
     """让模型按描述选择 Skill，并通过工具获取其内容。"""
 
+    _load_skill_name = "load_skill"
+    _read_resource_name = "read_skill_resource"
+    tool_names = (_load_skill_name, _read_resource_name)
+
     def __init__(
         self,
         registry: SkillRegistry | None = None,
@@ -39,7 +43,7 @@ class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
         self._registry = registry if registry is not None else SkillRegistry(())
         self._use_invocation_skills = use_invocation_skills
 
-        @tool
+        @tool(self._load_skill_name)
         def load_skill(name: str, runtime: ToolRuntime[Any, Any]) -> str:
             """按目录中的名称加载 Skill 的 Markdown 说明。"""
             try:
@@ -47,7 +51,7 @@ class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
             except SkillError as error:
                 raise ToolException(str(error)) from error
 
-        @tool
+        @tool(self._read_resource_name)
         def read_skill_resource(
             name: str, relative_path: str, runtime: ToolRuntime[Any, Any]
         ) -> str:

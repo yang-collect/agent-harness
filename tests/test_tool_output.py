@@ -73,6 +73,44 @@ class ToolOutputTests(TestCase):
         self.assertEqual(short.text, "OK")
         self.assertEqual(tool_messages(result["messages"]), [clipped, short])
 
+    def test_changed_outputs_emit_output_changed_events(self):
+        class FakeLogger:
+            def __init__(self):
+                self.calls = []
+
+            def emit(self, **kwargs):
+                self.calls.append(kwargs)
+
+        logger = FakeLogger()
+        middleware = ToolOutputMiddleware(
+            max_tokens_per_result=20, max_total_tokens=40, telemetry_logger=logger
+        )
+        messages = [
+            HumanMessage("Start"),
+            ToolMessage("c" * 30, tool_call_id="call-3", name="report"),
+            ToolMessage("b" * 50, tool_call_id="call-2", name="report"),
+            ToolMessage("a" * 50, tool_call_id="call-1", name="report"),
+        ]
+        updates = middleware.before_model({"messages": messages}, None)
+        # 从最新向前分配:call-1/call-2 按单结果限额截断(各占 20 字节),
+        # call-3 因总预算耗尽被清空,三条改写都发事件。
+        self.assertEqual(len(logger.calls), 3)
+        by_call = {call["attributes"]["gen_ai.tool.call.id"]: call for call in logger.calls}
+        truncated = by_call["call-1"]
+        self.assertEqual(truncated["event_name"], "harness.tool.output_changed")
+        self.assertEqual(truncated["attributes"]["harness.reason"], "per_result_limit")
+        self.assertEqual(truncated["attributes"]["harness.tool.output_bytes.before"], 50)
+        self.assertEqual(truncated["attributes"]["harness.tool.output_bytes.after"], 20)
+        self.assertEqual(truncated["attributes"]["harness.limit.value"], 20)
+        cleared = by_call["call-3"]
+        self.assertEqual(cleared["attributes"]["harness.reason"], "total_token_budget")
+        self.assertEqual(cleared["attributes"]["harness.tool.output_bytes.before"], 30)
+        self.assertEqual(cleared["attributes"]["harness.tool.output_bytes.after"], 0)
+        self.assertEqual(len(updates["messages"]), 3)
+        # 未配置遥测时行为不变,只改写不发事件。
+        plain = ToolOutputMiddleware(max_tokens_per_result=20, max_total_tokens=40)
+        self.assertIsNotNone(plain.before_model({"messages": messages}, None))
+
     def test_parallel_calls_share_budget_and_preserve_every_tool_call_id(self):
         model = RecordingModel(
             responses=[

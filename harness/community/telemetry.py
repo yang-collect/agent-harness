@@ -20,7 +20,19 @@ from opentelemetry._logs import Logger, SeverityNumber
 from opentelemetry.context import Context
 from pydantic import BaseModel
 
-from harness._internal import SUBAGENT_RUN_METADATA_KEY
+from harness._internal import (
+    LC_AGENT_NAME_METADATA_KEY,
+    LC_SOURCE_METADATA_KEY,
+    LC_SOURCE_SUMMARIZATION,
+    MCP_SERVER_METADATA_KEY,
+    MCP_TOOL_METADATA_KEY,
+    REQUEST_ID_CONFIG_KEY,
+    SUBAGENT_RUN_METADATA_KEY,
+    TOOL_SOURCE_MCP,
+    TOOL_SOURCE_METADATA_KEY,
+    TOOL_SOURCE_TOOL,
+    TURN_ID_CONFIG_KEY,
+)
 from harness.limits import CallBudget, CallLimitExceededError
 from harness.mcp import MCPToolError
 from harness.usage import TokenUsageCallbackHandler
@@ -236,17 +248,65 @@ def _redact_json(value):
     return value
 
 
-def _content(span, part, value):
+# 单字段内联上限(docs/tracing-schema.md):按 UTF-8 序列化后的字节数计算,
+# 超限时保留有界预览并标记 truncated;完整外存属于部署侧配置,当前版本不实现。
+_INLINE_LIMIT_BYTES = 16 * 1024
+# 流式增量的累积条数上限,约束长流式响应在内存中的暂存量。
+_PARTIAL_CHUNK_LIMIT = 512
+# chat 输入按条截断:保留首条(最终系统指令)与最近若干条消息,控制序列化成本。
+_CHAT_INPUT_HEAD = 1
+_CHAT_INPUT_TAIL = 20
+# capture_failed 事件的限频间隔,避免遥测自身故障刷屏。
+_CAPTURE_FAILED_INTERVAL_SECONDS = 60.0
+
+
+def _inline_preview(encoded: str, limit: int = _INLINE_LIMIT_BYTES) -> str:
+    """按 UTF-8 字节数截断出有界预览,不切断多字节字符。"""
+    data = encoded.encode("utf-8")
+    if len(data) <= limit:
+        return encoded
+    return data[:limit].decode("utf-8", errors="ignore")
+
+
+def _content(span, part, value) -> Exception | None:
     """把载荷序列化后写入 Span 属性;失败只降级记录,不影响主流程。"""
     if not span.is_recording():
-        return
+        return None
     try:
         encoded = json.dumps(_payload(value), ensure_ascii=False)
     except Exception as error:  # noqa: BLE001
         span.set_attribute(f"harness.payload.{part}.status", "error")
+        span.set_attribute(f"harness.payload.{part}.reason", type(error).__name__)
         _LOGGER.warning("Telemetry payload capture failed (%s)", type(error).__name__)
-    else:
-        span.set_attribute(f"langfuse.observation.{part}", encoded)
+        return error
+    size = len(encoded.encode("utf-8"))
+    span.set_attribute(f"harness.payload.{part}.size_bytes", size)
+    if size > _INLINE_LIMIT_BYTES:
+        span.set_attribute(f"harness.payload.{part}.status", "truncated")
+        span.set_attribute(f"harness.payload.{part}.reason", "inline_limit_exceeded")
+        span.set_attribute(f"langfuse.observation.{part}", _inline_preview(encoded))
+        return None
+    span.set_attribute(f"harness.payload.{part}.status", "inline")
+    span.set_attribute(f"langfuse.observation.{part}", encoded)
+    return None
+
+
+def _bounded_messages(messages):
+    """超长对话历史只保留首条与最近若干条消息,控制逐次调用的序列化成本。"""
+    if len(messages) != 1:
+        # 多提示词批量为罕见路径,原样保留,交由 _content 的字节上限兜底。
+        return messages
+    history = messages[0]
+    if len(history) <= _CHAT_INPUT_HEAD + _CHAT_INPUT_TAIL:
+        return messages[0] if len(messages) == 1 else messages
+    dropped = len(history) - _CHAT_INPUT_HEAD - _CHAT_INPUT_TAIL
+    return [
+        [
+            {"dropped_history_messages": dropped},
+            *history[:_CHAT_INPUT_HEAD],
+            *history[-_CHAT_INPUT_TAIL:],
+        ]
+    ]
 
 
 def _outcome(error):
@@ -298,6 +358,8 @@ class ExecutionTelemetry(BaseCallbackHandler):
         self._parents = {}
         self._tool_runs = set()
         self._partial = {}
+        self._partial_overflow = set()
+        self._last_capture_failed = 0.0
         self._budget = budget
         self._model_runs = set()
         self._reported_model_blocks = set()
@@ -313,7 +375,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         thread = configurable.get("thread_id")
         if thread is not None:
             ids["thread_id"] = str(thread)
-        ids["turn_id"] = str(configurable.get("harness_turn_id") or uuid4())
+        ids["turn_id"] = str(configurable.get(TURN_ID_CONFIG_KEY) or uuid4())
         # 同一组标识同时写入 harness.* 与 langfuse.* 属性,便于在不同后端检索。
         self._attributes = {
             **{f"harness.{key.replace('_', '.')}": value for key, value in ids.items()},
@@ -322,7 +384,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         if thread is not None:
             # thread_id 在 Langfuse 中对应会话 ID。
             self._attributes["langfuse.session.id"] = str(thread)
-        if request_id := configurable.get("harness_request_id"):
+        if request_id := configurable.get(REQUEST_ID_CONFIG_KEY):
             self._attributes["harness.request.id"] = str(request_id)
         upstream = trace.get_current_span().get_span_context()
         # 用全新 Context 启动根 Span,不挂到调用方的活跃 Span 上;外部上下文仅以 Link 关联。
@@ -333,7 +395,10 @@ class ExecutionTelemetry(BaseCallbackHandler):
             links=[trace.Link(upstream)] if upstream.is_valid else None,
         )
         # LangGraph 从中断恢复时输入为 None,此时以占位内容记录。
-        _content(self._root, "input", {"action": "retry"} if inputs is None else inputs)
+        if failure := _content(
+            self._root, "input", {"action": "retry"} if inputs is None else inputs
+        ):
+            self._capture_failed("payload.input", failure)
         self._event(self._root, "harness.run.started")
         # 记录被恢复的中断 ID,便于在追踪中把中断与恢复串联起来。
         if isinstance(inputs, Command) and inputs.resume is not None:
@@ -373,9 +438,28 @@ class ExecutionTelemetry(BaseCallbackHandler):
         except Exception as error:  # noqa: BLE001
             _LOGGER.warning("Telemetry log capture failed (%s)", type(error).__name__)
 
+    def _capture_failed(self, stage: str, error: Exception, run_id=None) -> None:
+        """按限频上报采集失败事件,对齐 tracing-schema 的 capture_failed 约定。"""
+        now = monotonic()
+        with self._lock:
+            if now - self._last_capture_failed < _CAPTURE_FAILED_INTERVAL_SECONDS:
+                return
+            self._last_capture_failed = now
+        attrs = {
+            "harness.capture.stage": stage,
+            "harness.capture.error": type(error).__name__,
+            **({"langchain.run_id": str(run_id)} if run_id else {}),
+        }
+        self._event(
+            self._root,
+            "harness.telemetry.capture_failed",
+            severity=SeverityNumber.WARN,
+            **attrs,
+        )
+
     def _start(self, name, kind, run_id, parent_id, metadata, inputs, **attrs):
         """开启步骤 Span,并挂到回调谱系中最近的已知父 Span 上。"""
-        agent = (metadata or {}).get("lc_agent_name") or self._name
+        agent = (metadata or {}).get(LC_AGENT_NAME_METADATA_KEY) or self._name
         cursor = parent_id
         # 父 Span 可能尚未记录(回调乱序到达),沿 parent 链向上找最近的已知祖先。
         while cursor is not None and cursor not in self._steps:
@@ -394,7 +478,8 @@ class ExecutionTelemetry(BaseCallbackHandler):
         )
         self._steps[run_id] = span
         self._parents[run_id] = parent_id
-        _content(span, "input", inputs)
+        if failure := _content(span, "input", inputs):
+            self._capture_failed("payload.input", failure, run_id)
         return span
 
     def _end(self, run_id, output=None, error=None, outcome=None):
@@ -404,8 +489,8 @@ class ExecutionTelemetry(BaseCallbackHandler):
             return
         outcome = outcome or _outcome(error)
         _stamp(span, outcome, error)
-        if output is not None:
-            _content(span, "output", output)
+        if output is not None and (failure := _content(span, "output", output)):
+            self._capture_failed("payload.output", failure, run_id)
         if outcome == "error":
             self._event(
                 span,
@@ -477,17 +562,17 @@ class ExecutionTelemetry(BaseCallbackHandler):
         self._usage.on_tool_start(
             serialized, input_str, run_id=run_id, metadata=metadata
         )
-        name = serialized["name"]
-        mcp = (metadata or {}).get("mcp") or {}
+        # serialized 的类型契约为 dict | None,取名失败不得拖垮整个 Span 创建。
+        name = (serialized or {}).get("name")
+        metadata = metadata or {}
+        source = metadata.get(TOOL_SOURCE_METADATA_KEY, TOOL_SOURCE_TOOL)
         mcp_attributes = (
             {
-                "harness.tool.source": "mcp",
-                "harness.mcp.server": mcp["server_alias"],
-                "harness.mcp.tool": mcp["tool_name"],
+                key: metadata[key]
+                for key in (MCP_SERVER_METADATA_KEY, MCP_TOOL_METADATA_KEY)
+                if isinstance(metadata.get(key), str)
             }
-            if isinstance(mcp, Mapping)
-            and isinstance(mcp.get("server_alias"), str)
-            and isinstance(mcp.get("tool_name"), str)
+            if source == TOOL_SOURCE_MCP
             else {}
         )
         with self._lock:
@@ -502,8 +587,15 @@ class ExecutionTelemetry(BaseCallbackHandler):
                 metadata,
                 input_str if inputs is None else inputs,
                 **{
-                    "gen_ai.tool.name": name,
-                    "langfuse.observation.metadata.tool_name": name,
+                    **(
+                        {
+                            "gen_ai.tool.name": name,
+                            "langfuse.observation.metadata.tool_name": name,
+                        }
+                        if name
+                        else {}
+                    ),
+                    TOOL_SOURCE_METADATA_KEY: source,
                     **({"gen_ai.tool.call.id": tool_call_id} if tool_call_id else {}),
                     **mcp_attributes,
                 },
@@ -550,7 +642,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
         )
         metadata = metadata or {}
         attrs = {"gen_ai.operation.name": "chat"}
-        if metadata.get("lc_source") == "summarization":
+        if metadata.get(LC_SOURCE_METADATA_KEY) == LC_SOURCE_SUMMARIZATION:
             # 标记由摘要 Middleware 发起的调用,便于区分模型用途。
             attrs["harness.llm.purpose"] = "summarization"
         with self._lock:
@@ -561,7 +653,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
                 run_id,
                 parent_run_id,
                 metadata,
-                messages[0] if len(messages) == 1 else messages,
+                _bounded_messages(messages),
                 **attrs,
             )
 
@@ -571,14 +663,22 @@ class ExecutionTelemetry(BaseCallbackHandler):
             if run_id in self._steps:
                 # 流式调用先累积增量,最终响应缺席时可退回用作 Span 输出。
                 value = getattr(chunk, "message", token)
-                self._partial.setdefault(run_id, []).append(value)
+                self._append_partial(run_id, value)
 
     def on_stream_event(self, event, *, run_id, **kwargs):
         if event.get("event") not in {"content-block-start", "content-block-delta"}:
             return
         with self._lock:
             if run_id in self._steps:
-                self._partial.setdefault(run_id, []).append(event)
+                self._append_partial(run_id, event)
+
+    def _append_partial(self, run_id, value) -> None:
+        """累积流式增量;超过条数上限后丢弃后续,只记录溢出标记。"""
+        chunks = self._partial.setdefault(run_id, [])
+        if len(chunks) >= _PARTIAL_CHUNK_LIMIT:
+            self._partial_overflow.add(run_id)
+        else:
+            chunks.append(value)
 
     def on_llm_end(self, response, *, run_id, **kwargs):
         self._usage.on_llm_end(response, run_id=run_id)
@@ -660,6 +760,8 @@ class ExecutionTelemetry(BaseCallbackHandler):
                         "langfuse.observation.usage_details", json.dumps(counts)
                     )
             partial = self._partial.pop(run_id, [])
+            overflow = run_id in self._partial_overflow
+            self._partial_overflow.discard(run_id)
             outputs = (
                 [
                     getattr(item, "message", item.text)
@@ -671,7 +773,9 @@ class ExecutionTelemetry(BaseCallbackHandler):
             )
             # 没有最终响应时,退回使用累积的流式增量作为输出。
             output = outputs or (
-                {"partial": True, "chunks": partial} if partial else None
+                {"partial": True, "chunks_omitted": overflow, "chunks": partial}
+                if partial
+                else None
             )
             self._end(run_id, output, error, outcome)
 
@@ -679,6 +783,16 @@ class ExecutionTelemetry(BaseCallbackHandler):
         """从图状态更新中观测中断与工具错误,并上报为根 Span 事件。"""
         if not isinstance(data, Mapping):
             return
+        # 方法在流消费线程调用:状态读写统一入锁,避免与回调线程和 finish 竞争;
+        # 整体隔离后观测失败只降级为日志,不影响用户可见的执行流。
+        try:
+            with self._lock:
+                self._observe(data)
+        except Exception as error:
+            _LOGGER.exception("Telemetry failed to observe graph update")
+            self._capture_failed("observe_update", error)
+
+    def _observe(self, data):
         for item in data.get("__interrupt__", ()):
             # 同一中断只上报一次。
             if item.id not in self._interrupts:
@@ -784,7 +898,8 @@ class ExecutionTelemetry(BaseCallbackHandler):
                 if not isinstance(result, dict):
                     result = {"result": result}
                 result["tool_errors"] = list(self._tool_errors.values())
-            _content(self._root, "output", result)
+            if failure := _content(self._root, "output", result):
+                self._capture_failed("payload.output", failure)
             _stamp(self._root, outcome, error)
             attrs = {
                 "harness.outcome": outcome,

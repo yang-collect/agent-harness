@@ -2,8 +2,7 @@
 
 import asyncio
 import logging
-import re
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from os import getenv
@@ -15,7 +14,6 @@ from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware
 from langchain.tools import BaseTool
 from langchain_core.language_models import BaseChatModel
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.graph.state import CompiledStateGraph
 from langgraph.store.base import BaseStore
 from langgraph.types import Checkpointer
 from opentelemetry._logs import Logger
@@ -48,12 +46,12 @@ from harness.skills import SkillError, SkillRegistry
 from harness.skills.middleware import SkillsContext, SkillsMiddleware
 from harness.tools import calculate, create_docker_run_tool, current_time, string_length
 
-from .execution import open_execution
+from .execution import AgentGraph, open_execution
 from .subagents import SubagentsMiddleware, SubagentSpec
+from .tool_registry import RegisteredTool, ToolRegistration, bind_tools, resolve_tools
 
 __all__ = ["aopen_agent", "open_agent"]
 
-type RegisteredTool = BaseTool | Callable[..., Any]
 # 内置工具与调用方注册的工具合并,后者可覆盖同名内置工具。
 _BUILTIN_TOOLS = {tool.name: tool for tool in (calculate, current_time, string_length)}
 _LOGGER = logging.getLogger(__name__)
@@ -67,11 +65,17 @@ class _Definition:
     config: AgentConfig
     model: ModelConfig
     summary_model: ModelConfig | None
-    tools: list[RegisteredTool]
-    native_mcp_tools: list[MCPToolReference]
-    mcp_tool_names: list[str]
+    tools: dict[str, ToolRegistration]
     approval_tool_names: list[str]
     subagents: list[tuple[str, str, "_Definition"]]
+
+    @property
+    def native_mcp_tools(self) -> tuple[MCPToolReference, ...]:
+        return tuple(
+            registration.binding
+            for registration in self.tools.values()
+            if isinstance(registration.binding, MCPToolReference)
+        )
 
     def walk(self) -> Iterator["_Definition"]:
         yield self
@@ -90,7 +94,7 @@ def open_agent(
     store: BaseStore | None = None,
     tracer: Tracer | None = None,
     telemetry_logger: Logger | None = None,
-) -> Iterator[CompiledStateGraph]:
+) -> Iterator[AgentGraph]:
     """构建 Agent,并在上下文退出前保持已下载的 Skill 资源可用。"""
     settings, definition = _load_definition(
         global_path, agent_path, tools, checkpointer
@@ -125,7 +129,7 @@ async def aopen_agent(
     tracer: Tracer | None = None,
     telemetry_logger: Logger | None = None,
     global_settings: GlobalConfig | None = None,
-) -> AsyncIterator[CompiledStateGraph]:
+) -> AsyncIterator[AgentGraph]:
     """构建可异步执行的 Agent，并管理 MCP 连接和 Skill 资源。
 
     global_settings 可复用调用方已从 global_path 加载的配置。
@@ -241,7 +245,7 @@ def _open_graph(
     store: BaseStore | None,
     tracer: Tracer | None,
     telemetry_logger: Logger | None,
-) -> Iterator[CompiledStateGraph]:
+) -> Iterator[AgentGraph]:
     limits = definition.config.call_limits
     # 转成普通 dict 并剔除未配置的字段,供执行层构造调用预算。
     configured_limits = (
@@ -253,15 +257,13 @@ def _open_graph(
         adapters,
         bool(configured_limits),
         mcp_tools,
+        telemetry_logger=telemetry_logger,
     )
     if definition.config.clarification:
         middleware.append(ClarificationMiddleware())
     agent = create_agent(
         model,
-        tools=[
-            *definition.tools,
-            *(mcp_tools[ref] for ref in definition.native_mcp_tools),
-        ],
+        tools=bind_tools(definition.tools, mcp_tools, definition.path),
         system_prompt=prompt,
         middleware=middleware,
         context_schema=SkillsContext,
@@ -307,43 +309,35 @@ def _read_agent(
                 max_output_bytes=sandbox.max_output_bytes,
             ),
         }
-    native_mcp_tools = _resolve_mcp_references(config, settings, path)
-    registered = _resolve_tools(
-        config,
-        settings,
-        agent_tools,
-        path,
-        native_mcp_tools,
-        # 澄清交互只为顶层 Agent 预留工具名,Subagent 不参与澄清。
-        enable_clarification=config.clarification and not ancestors,
-    )
-    mcp_aliases = config.mcp_tools
-    mcp_field = "mcp_tools"
-    # 未单独配置 mcp_tools 时,回退使用 tool_errors.mcp_tools。
-    if mcp_aliases is None and config.tool_errors is not None:
-        mcp_aliases = config.tool_errors.mcp_tools
-        mcp_field = "tool_errors.mcp_tools"
-    local_names = {
-        alias: tool.name if isinstance(tool, BaseTool) else tool.__name__
-        for alias, tool in registered.items()
-    }
-    native_names = {reference.alias: reference.alias for reference in native_mcp_tools}
-    mcp_tool_names = [
-        *_resolve_tool_names(mcp_aliases or (), mcp_field, local_names, path),
-        *native_names,
-    ]
+    injected = set()
+    if config.subagents:
+        injected.add(SubagentsMiddleware.tool_name)
+    if config.clarification and not ancestors:
+        injected.update(tool.name for tool in ClarificationMiddleware.tools)
+    if config.task_notes:
+        injected.update(tool.name for tool in TaskNotesMiddleware.tools)
+    if config.skills.paths or (
+        settings.cloud.skills.enabled and config.skills.cloud_names
+    ):
+        injected.update(SkillsMiddleware.tool_names)
+    registered = resolve_tools(config, settings, agent_tools, path, injected)
     approval_tool_names = []
     if config.tool_approval is not None:
         approval = config.tool_approval
-        approval_tool_names = _resolve_tool_names(
-            approval.tools, "tool_approval.tools", {**local_names, **native_names}, path
-        )
+        if unknown := sorted(set(approval.tools) - registered.keys()):
+            raise ConfigError(
+                f"{path}: tool_approval.tools: inactive tool aliases {unknown!r}"
+            )
+        approval_tool_names = [registered[alias].name for alias in approval.tools]
         if approval.mcp:
-            if not mcp_tool_names:
+            mcp_names = [
+                entry.name for entry in registered.values() if entry.source == "mcp"
+            ]
+            if not mcp_names:
                 raise ConfigError(
                     f"{path}: tool_approval.mcp requires at least one tool in mcp or mcp_tools"
                 )
-            approval_tool_names.extend(mcp_tool_names)
+            approval_tool_names.extend(mcp_names)
     subagents = []
     # 去重的同时保持配置中的声明顺序。
     for name in dict.fromkeys(config.subagents):
@@ -363,9 +357,7 @@ def _read_agent(
         config,
         model,
         summary_model,
-        list(registered.values()),
-        native_mcp_tools,
-        mcp_tool_names,
+        registered,
         approval_tool_names,
         subagents,
     )
@@ -414,100 +406,6 @@ def _resolve_model(
     return settings.models[reference]
 
 
-def _resolve_tools(
-    config: AgentConfig,
-    settings: GlobalConfig,
-    tools: Mapping[str, RegisteredTool],
-    path: Path,
-    native_mcp_tools: Sequence[MCPToolReference],
-    *,
-    enable_clarification: bool,
-) -> dict[str, RegisteredTool]:
-    """把工具别名解析为已注册工具,并确保不与中间件注入的工具重名。"""
-    reserved = set()
-    # 先收集中间件将要注入的工具名,避免用户配置的工具与之冲突。
-    if config.subagents:
-        reserved.add("delegate")
-    if enable_clarification:
-        reserved.update(tool.name for tool in ClarificationMiddleware.tools)
-    if config.task_notes:
-        reserved.update(tool.name for tool in TaskNotesMiddleware.tools)
-    if config.skills.paths or (
-        settings.cloud.skills.enabled and config.skills.cloud_names
-    ):
-        reserved.update(("load_skill", "read_skill_resource"))
-    resolved = {}
-    for alias in config.tools:
-        if alias not in tools:
-            raise ConfigError(f"{path}: tools: unknown tool {alias!r}")
-        tool = tools[alias]
-        name = (
-            tool.name if isinstance(tool, BaseTool) else getattr(tool, "__name__", None)
-        )
-        if not name or not (callable(tool) or isinstance(tool, BaseTool)):
-            raise ConfigError(f"{path}: tools: invalid registered tool {alias!r}")
-        if name in reserved:
-            raise ConfigError(f"{path}: tools: duplicate tool name {name!r}")
-        reserved.add(name)
-        resolved[alias] = tool
-    for reference in native_mcp_tools:
-        name = reference.alias
-        if name in resolved or name in reserved:
-            raise ConfigError(
-                f"{path}: mcp.{reference.server}: duplicate tool name {name!r}"
-            )
-        reserved.add(name)
-    if config.tool_history is not None:
-        for group_name, group in config.tool_history.groups.items():
-            if unknown := sorted(set(group.tools) - reserved):
-                _LOGGER.warning(
-                    "%s: tool_history.groups.%s.tools: unregistered names retained for history: %s",
-                    path,
-                    group_name,
-                    ", ".join(unknown),
-                )
-    return resolved
-
-
-def _resolve_mcp_references(
-    config: AgentConfig, settings: GlobalConfig, path: Path
-) -> list[MCPToolReference]:
-    references = []
-    for server, selections in config.mcp.items():
-        if server not in settings.mcp_servers:
-            raise ConfigError(f"{path}: mcp.{server}: unknown MCP server")
-        seen = set()
-        for selection in selections:
-            if isinstance(selection, str):
-                name, alias = selection, f"{server}__{selection}"
-                if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", alias):
-                    raise ConfigError(
-                        f"{path}: mcp.{server}: tool {name!r} requires an explicit alias"
-                    )
-            else:
-                name, alias = selection.name, selection.alias
-            if name in seen:
-                raise ConfigError(
-                    f"{path}: mcp.{server}: duplicate remote tool {name!r}"
-                )
-            seen.add(name)
-            references.append(MCPToolReference(server, name, alias))
-    return references
-
-
-def _resolve_tool_names(
-    aliases: Sequence[str],
-    field: str,
-    names: Mapping[str, str],
-    path: Path,
-) -> list[str]:
-    """把工具别名解析为实际工具名,别名必须已在 tools 中启用。"""
-    # 未启用的别名对应的审批或限制永远不会生效,直接视为配置错误。
-    if unknown := set(aliases).difference(names):
-        raise ConfigError(f"{path}: {field}: inactive tool aliases {sorted(unknown)!r}")
-    return [names[alias] for alias in aliases]
-
-
 def _build_parts(
     definition: _Definition,
     prepared: Mapping[Path, tuple[str | None, SkillRegistry | None]],
@@ -516,6 +414,7 @@ def _build_parts(
     mcp_tools: Mapping[MCPToolReference, BaseTool],
     *,
     is_subagent: bool = False,
+    telemetry_logger: Logger | None = None,
 ) -> tuple[BaseChatModel, str | None, list[AgentMiddleware]]:
     """构建 Agent 的三要素:聊天模型、系统提示词与中间件列表。"""
     config = definition.config
@@ -536,14 +435,22 @@ def _build_parts(
     if definition.approval_tool_names:
         middleware.append(ToolApprovalMiddleware(definition.approval_tool_names))
     if enable_call_limits:
-        middleware.append(ToolCallBudgetMiddleware(mcp_tools=definition.mcp_tool_names))
-    if config.tool_errors is not None or definition.native_mcp_tools:
+        middleware.append(
+            ToolCallBudgetMiddleware(
+                mcp_tools=(
+                    entry.name
+                    for entry in definition.tools.values()
+                    if entry.source == "mcp"
+                )
+            )
+        )
+    native = definition.native_mcp_tools
+    if config.tool_errors is not None or native:
         middleware.append(
             ToolErrorMiddleware(
-                mcp_tools=definition.mcp_tool_names,
                 only_tools=None
                 if config.tool_errors is not None
-                else (ref.alias for ref in definition.native_mcp_tools),
+                else (ref.alias for ref in native),
             )
         )
     if config.tool_output is not None:
@@ -551,6 +458,7 @@ def _build_parts(
             ToolOutputMiddleware(
                 max_tokens_per_result=config.tool_output.max_tokens_per_result,
                 max_total_tokens=config.tool_output.max_total_tokens,
+                telemetry_logger=telemetry_logger,
             )
         )
     if config.summary is not None:
@@ -595,10 +503,7 @@ def _build_parts(
                     description=description,
                     system_prompt=child_prompt,
                     model=child_model,
-                    tools=[
-                        *child.tools,
-                        *(mcp_tools[ref] for ref in child.native_mcp_tools),
-                    ],
+                    tools=bind_tools(child.tools, mcp_tools, child.path),
                     middleware=child_middleware,
                 )
             )

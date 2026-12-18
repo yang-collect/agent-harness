@@ -193,9 +193,6 @@ async def _adapt_tool(
             "name": reference.alias,
             "coroutine": call_tool,
             "handle_tool_error": False,
-            "metadata": {
-                "mcp": {"server_alias": reference.server, "tool_name": reference.name}
-            },
         }
     )
 

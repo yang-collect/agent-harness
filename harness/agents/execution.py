@@ -6,19 +6,23 @@ from typing import Any
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.callbacks.manager import BaseCallbackManager
-from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph._internal._config import ensure_config
 from langgraph._internal._constants import (
     CONFIG_KEY_CHECKPOINT_NS,
     CONFIG_KEY_TASK_ID,
     NS_SEP,
 )
+from langgraph.constants import INTERRUPT
 from langgraph.graph.state import CompiledStateGraph
 from opentelemetry._logs import Logger
 from opentelemetry.trace import Tracer
 
 from harness.community.telemetry import ExecutionTelemetry
 from harness.limits import CallBudget
+
+# 装配层返回、会话层消费的图入口:原生编译图,或带预算与遥测的委托包装。
+type AgentGraph = CompiledStateGraph | _AgentGraph
 
 
 @contextmanager
@@ -28,7 +32,7 @@ def open_execution(
     limits: dict[str, int],
     tracer: Tracer | None,
     logger: Logger | None,
-) -> Iterator[CompiledStateGraph]:
+) -> Iterator[AgentGraph]:
     """应用执行期选项;仅在日志上报场景下负责创建并持有 Tracer。"""
     with ExitStack() as resources:
         if tracer is None and logger is not None:
@@ -40,44 +44,42 @@ def open_execution(
             tracer = provider.get_tracer("agent-harness")
         # 既无预算也无遥测时直接返回原对象,避免无谓的包装。
         yield (
-            _AgentGraph.from_agent(agent, limits, tracer, logger)
+            _AgentGraph(agent, limits=limits, tracer=tracer, logger=logger)
             if limits or tracer is not None
             else agent
         )
 
 
-class _AgentGraph(CompiledStateGraph):
-    """把预算与遥测限定为一次调用,供所有图入口共享。"""
+class _AgentGraph:
+    """把预算与遥测限定为一次调用,显式委托编译图的所有入口。
+
+    刻意不继承 CompiledStateGraph、也不复制其内部状态:SDK 升级调整内部
+    结构时,委托仍转发到真实对象,而不是带着过期的复制状态静默出错。
+    """
 
     def __init__(
         self,
+        compiled: CompiledStateGraph,
         *,
-        _call_limits: dict[str, int],
-        _tracer: Tracer | None,
-        _logger: Logger | None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self._call_limits = _call_limits
-        self._tracer = _tracer
-        self._logger = _logger
-
-    @classmethod
-    def from_agent(
-        cls,
-        agent: CompiledStateGraph,
         limits: dict[str, int],
         tracer: Tracer | None,
         logger: Logger | None,
-    ) -> CompiledStateGraph:
-        # 保留编译之后才安装的映射器与序列化设置。
-        # 绕过 __init__,直接复制原编译图的内部状态,避免重复编译。
-        configured = cls.__new__(cls)
-        vars(configured).update(vars(agent))
-        configured._call_limits = limits
-        configured._tracer = tracer
-        configured._logger = logger
-        return configured
+    ) -> None:
+        self._compiled = compiled
+        self._call_limits = limits
+        self._tracer = tracer
+        self._logger = logger
+
+    @property
+    def config(self) -> RunnableConfig:
+        return self._compiled.config
+
+    @property
+    def stream_mode(self) -> Any:
+        return self._compiled.stream_mode
+
+    def get_name(self, *args: Any, **kwargs: Any) -> str:
+        return self._compiled.get_name(*args, **kwargs)
 
     def stream(
         self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
@@ -85,13 +87,15 @@ class _AgentGraph(CompiledStateGraph):
         with self._execution(input, config) as (run_config, execution):
             modes = self._requested_modes(kwargs, config)
             if execution is None:
-                yield from super().stream(
+                yield from self._compiled.stream(
                     input, run_config, **{**kwargs, "stream_mode": modes}
                 )
                 return
             namespace = self._run_namespace(run_config)
             options = self._instrumented_options(kwargs, modes)
-            with closing(super().stream(input, run_config, **options)) as stream:
+            with closing(
+                self._compiled.stream(input, run_config, **options)
+            ) as stream:
                 for chunk in stream:
                     yield from self._observe(execution, modes, kwargs, chunk, namespace)
 
@@ -107,7 +111,7 @@ class _AgentGraph(CompiledStateGraph):
                 else {**kwargs, "stream_mode": modes}
             )
             async with aclosing(
-                super().astream(input, run_config, **options)
+                self._compiled.astream(input, run_config, **options)
             ) as stream:
                 async for chunk in stream:
                     if execution is None:
@@ -117,6 +121,99 @@ class _AgentGraph(CompiledStateGraph):
                             execution, modes, kwargs, chunk, namespace
                         ):
                             yield public_chunk
+
+    def invoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
+        """镜像 Pregel.invoke 的默认 values 收集路径,但经插桩 stream 转发。
+
+        预算与遥测依赖被重写的 stream/astream;包装后若直接转发原生 invoke,
+        其内部的 self.stream 不会经过插桩,预算拦截与遥测观察会被整体绕过。
+        非默认流模式或 v2 格式退回原生实现(不经插桩)。
+        """
+        if (
+            kwargs.get("stream_mode", "values") != "values"
+            or kwargs.get("version", "v1") != "v1"
+        ):
+            return self._compiled.invoke(input, config, **kwargs)
+        latest: Any = None
+        interrupts: list[Any] = []
+        for chunk in self.stream(input, config, stream_mode=["updates", "values"], **kwargs):
+            if len(chunk) == 2:
+                mode, payload = chunk
+            else:
+                _, mode, payload = chunk
+            if (
+                mode == "updates"
+                and isinstance(payload, dict)
+                and (ints := payload.get(INTERRUPT)) is not None
+            ):
+                interrupts.extend(ints)
+            elif mode == "values":
+                latest = payload
+        if interrupts:
+            return (
+                {**latest, INTERRUPT: interrupts}
+                if isinstance(latest, dict)
+                else {INTERRUPT: interrupts}
+            )
+        return latest
+
+    async def ainvoke(
+        self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
+    ) -> Any:
+        """ainvoke 的镜像版本,语义与 invoke 相同。"""
+        if (
+            kwargs.get("stream_mode", "values") != "values"
+            or kwargs.get("version", "v1") != "v1"
+        ):
+            return await self._compiled.ainvoke(input, config, **kwargs)
+        latest: Any = None
+        interrupts: list[Any] = []
+        async for chunk in self.astream(
+            input, config, stream_mode=["updates", "values"], **kwargs
+        ):
+            if len(chunk) == 2:
+                mode, payload = chunk
+            else:
+                _, mode, payload = chunk
+            if (
+                mode == "updates"
+                and isinstance(payload, dict)
+                and (ints := payload.get(INTERRUPT)) is not None
+            ):
+                interrupts.extend(ints)
+            elif mode == "values":
+                latest = payload
+        if interrupts:
+            return (
+                {**latest, INTERRUPT: interrupts}
+                if isinstance(latest, dict)
+                else {INTERRUPT: interrupts}
+            )
+        return latest
+
+    def astream_events(
+        self,
+        input: Any,
+        config: RunnableConfig | None = None,
+        *,
+        version: str = "v2",
+        **kwargs: Any,
+    ) -> Any:
+        """经插桩 astream 消费事件流;Pregel 原生实现会绕过预算与遥测。"""
+        if version != "v2":
+            # v1 已废弃、v3 实验性:非默认版本退回原生实现。
+            return self._compiled.astream_events(input, config, version=version, **kwargs)
+        # 该实现仅通过 self.astream 消费事件,以未绑定方式复用公共逻辑。
+        return Runnable._astream_events_v1_v2(
+            self, input, config, version="v2", **kwargs
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        # 其余入口(aget_state、aupdate_state 等)统一转发;
+        # 以下划线开头的未定义属性按缺失处理,避免内部查找走委托。
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._compiled, name)
 
     @contextmanager
     def _execution(
