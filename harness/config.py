@@ -39,6 +39,7 @@ type NonBlank = Annotated[str, StringConstraints(pattern=r"\S")]
 type Name = Annotated[str, StringConstraints(pattern=r"^\S+$")]
 type PositiveInt = Annotated[int, Field(gt=0)]
 type PositiveFloat = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+type MCPToolAlias = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 
 
 class ConfigError(ValueError):
@@ -119,12 +120,61 @@ class _SubagentConfig(_Settings):
     config: NonBlank
 
 
+class _MCPServerConfig(_Settings):
+    discovery_timeout_seconds: PositiveFloat = 10.0
+    call_timeout_seconds: PositiveFloat = 30.0
+
+
+class MCPHTTPConfig(_MCPServerConfig):
+    transport: Literal["streamable_http"]
+    url: NonBlank
+    token_env: Name | None = None
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        url = urlsplit(value)
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+            or any(character.isspace() for character in value)
+        ):
+            raise ValueError(
+                "url must be an HTTP(S) URL without credentials, query or fragment"
+            )
+        if url.port == 0:
+            raise ValueError("url must specify a valid port")
+        return value
+
+
+class MCPStdioConfig(_MCPServerConfig):
+    transport: Literal["stdio"]
+    command: NonBlank
+    args: list[str] = Field(default_factory=list)
+    cwd: NonBlank | None = None
+    env: dict[Name, Name] = Field(default_factory=dict)
+
+
+type MCPServerConfig = Annotated[
+    MCPHTTPConfig | MCPStdioConfig, Field(discriminator="transport")
+]
+
+
+class MCPToolConfig(_Settings):
+    name: Name
+    alias: MCPToolAlias
+
+
 class GlobalConfig(_Settings):
-    """模型别名、Nacos 端点以及按名称引用的 Subagent 配置文件。"""
+    """定义模型、Nacos 端点、MCP 服务和子 Agent。"""
 
     models: dict[Name, ModelConfig] = Field(default_factory=dict)
     cloud: _CloudConfig = Field(default_factory=_CloudConfig)
     subagents: dict[Name, _SubagentConfig] = Field(default_factory=dict)
+    mcp_servers: dict[MCPToolAlias, MCPServerConfig] = Field(default_factory=dict)
 
 
 class _ResourceVersion(_Settings):
@@ -239,6 +289,9 @@ class AgentConfig(_Settings):
     call_limits: CallLimitsConfig | None = None
     tools: list[Name] = Field(default_factory=list)
     mcp_tools: list[Name] | None = None
+    mcp: dict[
+        MCPToolAlias, Annotated[list[Name | MCPToolConfig], Field(min_length=1)]
+    ] = Field(default_factory=dict)
     docker_sandbox: _DockerSandboxConfig = Field(default_factory=_DockerSandboxConfig)
     skills: _SkillsConfig = Field(default_factory=_SkillsConfig)
     subagents: list[Name] = Field(default_factory=list)

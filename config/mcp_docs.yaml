@@ -1,0 +1,10 @@
+name: docs_assistant
+model: default
+system_prompt: |
+  Answer in the user's language. Use the documentation search tool for LangChain questions.
+mcp:
+  langchain_docs: [search_docs_by_lang_chain]
+tool_output: {}
+call_limits:
+  total_calls: 12
+  mcp_calls: 3
