@@ -30,8 +30,14 @@ class SkillsContext:
 class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
     """让模型按描述选择 Skill，并通过工具获取其内容。"""
 
-    def __init__(self, registry: SkillRegistry | None = None) -> None:
+    def __init__(
+        self,
+        registry: SkillRegistry | None = None,
+        *,
+        use_invocation_skills: bool = True,
+    ) -> None:
         self._registry = registry if registry is not None else SkillRegistry(())
+        self._use_invocation_skills = use_invocation_skills
 
         @tool
         def load_skill(name: str, runtime: ToolRuntime[Any, Any]) -> str:
@@ -69,7 +75,9 @@ class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
         request: ModelRequest[SkillsContext],
         handler: Callable[[ModelRequest[SkillsContext]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
-        if getattr(request.runtime.context, "active_skills", ()):
+        if self._use_invocation_skills and getattr(
+            request.runtime.context, "active_skills", ()
+        ):
             # 显式选择 Skill 会读取文件，交给工作线程以免阻塞事件循环。
             request = await asyncio.to_thread(self._with_skills, request)
         else:
@@ -80,6 +88,8 @@ class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
         self, request: ModelRequest[SkillsContext]
     ) -> ModelRequest[SkillsContext]:
         context = request.runtime.context
+        if not self._use_invocation_skills:
+            context = None
         # dict.fromkeys 在去重的同时保留原始顺序。
         active_skills = tuple(dict.fromkeys(getattr(context, "active_skills", ())))
         registry = self._registry_for(context)
@@ -126,6 +136,8 @@ class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
         )
 
     def _registry_for(self, context: SkillsContext | None) -> SkillRegistry:
+        if not self._use_invocation_skills:
+            return self._registry
         # 显式传入的注册表优先，空注册表也会覆盖默认注册表。
         registry = getattr(context, "skill_registry", None)
         return registry if registry is not None else self._registry

@@ -9,7 +9,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from harness.agents.subagents import SubagentsMiddleware, SubagentSpec
 from harness.skills import SkillRegistry
-from harness.skills.middleware import SkillsMiddleware
+from harness.skills.middleware import SkillsContext, SkillsMiddleware
 from tests.helpers import RecordingModel, tool_call
 
 
@@ -23,6 +23,107 @@ class UnavailableModel(RecordingModel):
 
 
 class SubagentsTests(TestCase):
+    def test_role_skills_use_own_catalog_with_parent_invocation_context(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        registries = {}
+        for role in ("parent", "writer", "editor"):
+            directory = root / role
+            directory.mkdir()
+            (directory / "SKILL.md").write_text(
+                f"---\nname: guide\ndescription: {role} catalog\n---\n{role} instructions\n",
+                encoding="utf-8",
+            )
+            (directory / "resource.txt").write_text(
+                f"{role} resource", encoding="utf-8"
+            )
+            registries[role] = SkillRegistry(directory)
+        registries["empty"] = SkillRegistry(())
+        context = SkillsContext(
+            active_skills=("guide",), skill_registry=registries["parent"]
+        )
+        names = ("writer", "editor", "empty")
+        for async_execution in (False, True):
+            with self.subTest(async_execution=async_execution):
+                models = {
+                    name: RecordingModel(
+                        responses=[
+                            *(
+                                [
+                                    tool_call("load_skill", {"name": "guide"}),
+                                    tool_call(
+                                        "read_skill_resource",
+                                        {
+                                            "name": "guide",
+                                            "relative_path": "resource.txt",
+                                        },
+                                    ),
+                                ]
+                                if name != "empty"
+                                else []
+                            ),
+                            AIMessage(content="Done"),
+                        ]
+                    )
+                    for name in names
+                }
+                parent = RecordingModel(
+                    responses=[
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": name,
+                                    "name": "delegate",
+                                    "args": {"name": name, "task": name},
+                                }
+                                for name in names
+                            ],
+                        ),
+                        AIMessage(content="Done"),
+                    ]
+                )
+                agent = create_agent(
+                    parent,
+                    context_schema=SkillsContext,
+                    middleware=[
+                        SkillsMiddleware(),
+                        SubagentsMiddleware(
+                            [
+                                SubagentSpec(
+                                    name,
+                                    f"{name} role",
+                                    f"You are {name}.",
+                                    model=models[name],
+                                    skills=registries[name],
+                                )
+                                for name in names
+                            ]
+                        ),
+                    ],
+                )
+                payload = {"messages": [{"role": "user", "content": "Delegate."}]}
+                if async_execution:
+                    run(agent.ainvoke(payload, context=context))
+                else:
+                    agent.invoke(payload, context=context)
+                self.assertIn("parent instructions", parent.requests[0][0].text)
+                for name, model in models.items():
+                    prompt = model.requests[0][0].text
+                    self.assertNotIn("parent catalog", prompt)
+                    self.assertNotIn("Instructions for selected Skill", prompt)
+                    if name == "empty":
+                        self.assertNotIn("Available Skills", prompt)
+                        continue
+                    self.assertIn(f"{name} catalog", prompt)
+                    self.assertEqual(
+                        [
+                            m.text
+                            for m in model.requests[-1]
+                            if isinstance(m, ToolMessage)
+                        ],
+                        [f"{name} instructions\n", f"{name} resource"],
+                    )
+
     def test_delegation_runs_the_selected_roles_tools(self):
         def count_words(text: str) -> int:
             """Count words in text."""

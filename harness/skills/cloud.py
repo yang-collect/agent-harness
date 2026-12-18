@@ -3,8 +3,6 @@
 import json
 import re
 import shutil
-import sqlite3
-from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from http.client import HTTPException
@@ -13,18 +11,36 @@ from tempfile import mkdtemp
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener
 
+from sqlalchemy import (
+    URL,
+    CheckConstraint,
+    Column,
+    Connection,
+    Engine,
+    Integer,
+    MetaData,
+    Table,
+    Text,
+    create_engine,
+    select,
+)
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.pool import NullPool
+from sqlalchemy.schema import CreateTable
+
 from harness._internal.http import NoRedirects
 
 from .registry import SkillError, SkillRegistry
 
 _SKILL_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
-_CREATE_STATE = """
-CREATE TABLE IF NOT EXISTS current_snapshot (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    revision INTEGER NOT NULL,
-    directory TEXT NOT NULL
+_STATE = Table(
+    "current_snapshot",
+    MetaData(),
+    Column("id", Integer, primary_key=True),
+    Column("revision", Integer, nullable=False),
+    Column("directory", Text, nullable=False),
+    CheckConstraint("id = 1"),
 )
-"""
 
 
 class SkillSyncError(SkillError):
@@ -100,13 +116,10 @@ class CloudSkillsClient:
         published = False
         try:
             root.mkdir(parents=True, exist_ok=True)
-            with (
-                closing(sqlite3.connect(root / "state.sqlite3")) as connection,
-                connection,
-            ):
-                connection.execute(_CREATE_STATE)
+            with _state_engine(root / "state.sqlite3").begin() as connection:
+                connection.execute(CreateTable(_STATE, if_not_exists=True))
                 # 先取得写锁，再读取本地版本，避免并发写入使用同一基准版本。
-                connection.execute("BEGIN IMMEDIATE")
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
                 revision, previous = _snapshot(connection, root)
                 if batch.revision <= revision:
                     return revision
@@ -129,14 +142,15 @@ class CloudSkillsClient:
 
                 # 文件校验通过后，事务提交时才对其他读取者公开新版本。
                 connection.execute(
-                    "INSERT OR REPLACE INTO current_snapshot VALUES (1, ?, ?)",
-                    (batch.revision, snapshot.name),
+                    _STATE.insert()
+                    .prefix_with("OR REPLACE")
+                    .values(id=1, revision=batch.revision, directory=snapshot.name)
                 )
             published = True
             return batch.revision
         except SkillSyncError:
             raise
-        except (OSError, sqlite3.Error, SkillError, UnicodeError) as error:
+        except (OSError, SQLAlchemyError, SkillError, UnicodeError) as error:
             raise SkillSyncError(
                 f"Could not apply cloud Skill revision {batch.revision}: {error}"
             ) from error
@@ -161,10 +175,10 @@ class CloudSkillsClient:
         if not database.is_file():
             return 0, None
         try:
-            with closing(sqlite3.connect(database)) as connection:
-                connection.execute(_CREATE_STATE)
+            with _state_engine(database).begin() as connection:
+                connection.execute(CreateTable(_STATE, if_not_exists=True))
                 return _snapshot(connection, root)
-        except sqlite3.Error as error:
+        except SQLAlchemyError as error:
             raise SkillSyncError(
                 f"Could not read cached Skill revision: {error}"
             ) from error
@@ -199,11 +213,19 @@ class CloudSkillsClient:
             ) from error
 
 
-def _snapshot(connection: sqlite3.Connection, root: Path) -> tuple[int, Path | None]:
+def _state_engine(database: Path) -> Engine:
+    return create_engine(
+        URL.create("sqlite+pysqlite", database=str(database)),
+        poolclass=NullPool,
+        hide_parameters=True,
+    )
+
+
+def _snapshot(connection: Connection, root: Path) -> tuple[int, Path | None]:
     """读取当前快照的版本号和目录；尚无快照时返回 (0, None)。"""
     row = connection.execute(
-        "SELECT revision, directory FROM current_snapshot WHERE id = 1"
-    ).fetchone()
+        select(_STATE.c.revision, _STATE.c.directory).where(_STATE.c.id == 1)
+    ).one_or_none()
     if row is None:
         return 0, None
     revision, directory = row

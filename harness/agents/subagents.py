@@ -62,7 +62,9 @@ class SubagentsMiddleware(AgentMiddleware):
 
             middleware = list(spec.middleware)
             if spec.skills is not None:
-                middleware.append(SkillsMiddleware(spec.skills))
+                middleware.append(
+                    SkillsMiddleware(spec.skills, use_invocation_skills=False)
+                )
             agents[spec.name] = create_agent(
                 model,
                 tools=spec.tools,
