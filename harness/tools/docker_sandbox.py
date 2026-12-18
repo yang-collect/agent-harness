@@ -10,9 +10,16 @@ from uuid import uuid4
 from langchain.tools import BaseTool, ToolException, tool
 from pydantic import Field
 
-DEFAULT_IMAGE = "alpine:3.22"
-DEFAULT_TIMEOUT_SECONDS = 30
-DEFAULT_MAX_OUTPUT_BYTES = 16_384
+from harness._internal.defaults import (
+    DEFAULT_DOCKER_IMAGE as DEFAULT_IMAGE,
+)
+from harness._internal.defaults import (
+    DEFAULT_DOCKER_MAX_OUTPUT_BYTES as DEFAULT_MAX_OUTPUT_BYTES,
+)
+from harness._internal.defaults import (
+    DEFAULT_DOCKER_TIMEOUT_SECONDS as DEFAULT_TIMEOUT_SECONDS,
+)
+
 # docker create/rm 等管理操作的超时时间，与容器内命令的执行超时相互独立。
 _MANAGEMENT_TIMEOUT_SECONDS = 10
 

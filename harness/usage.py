@@ -19,7 +19,11 @@ from langchain_core.outputs import (
 )
 from langchain_core.utils.utils import LC_ID_PREFIX
 
-from ._internal import SUBAGENT_RUN_METADATA_KEY
+from ._internal import (
+    MODEL_NAME_METADATA_KEY,
+    MODEL_PROVIDER_METADATA_KEY,
+    SUBAGENT_RUN_METADATA_KEY,
+)
 
 __all__ = ["ModelTokenUsage", "TokenUsageCallbackHandler", "TokenUsageReport"]
 
@@ -168,8 +172,10 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
                         if metadata.get("lc_source") == "summarization"
                         else "chat"
                     ),
-                    provider=_name(metadata.get("ls_provider")),
-                    request_model=_name(metadata.get("ls_model_name")),
+                    provider=_name(metadata.get(MODEL_PROVIDER_METADATA_KEY))
+                    or _name(metadata.get("ls_provider")),
+                    request_model=_name(metadata.get("ls_model_name"))
+                    or _name(metadata.get(MODEL_NAME_METADATA_KEY)),
                 )
 
     def on_llm_new_token(

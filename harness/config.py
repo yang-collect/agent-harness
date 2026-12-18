@@ -18,16 +18,14 @@ from pydantic import (
 )
 from yaml.nodes import MappingNode, ScalarNode
 
-from harness.llm import LLMConfig
-from harness.middleware.tool_output import (
+from harness._internal.defaults import (
+    DEFAULT_DOCKER_IMAGE,
+    DEFAULT_DOCKER_MAX_OUTPUT_BYTES,
+    DEFAULT_DOCKER_TIMEOUT_SECONDS,
     DEFAULT_MAX_TOKENS_PER_RESULT,
     DEFAULT_MAX_TOTAL_TOKENS,
 )
-from harness.tools.docker_sandbox import (
-    DEFAULT_IMAGE,
-    DEFAULT_MAX_OUTPUT_BYTES,
-    DEFAULT_TIMEOUT_SECONDS,
-)
+from harness._internal.llm_config import LLMConfig
 
 __all__ = [
     "AgentConfig",
@@ -55,6 +53,7 @@ class _Settings(BaseModel):
 class ModelConfig(_Settings):
     protocol: Name
     model: NonBlank
+    provider: Name | None = None
     base_url: NonBlank | None = None
     api_key_env: Name | None = None
     timeout: PositiveFloat | None = None
@@ -65,6 +64,7 @@ class ModelConfig(_Settings):
         return LLMConfig(
             protocol=self.protocol,
             model=self.model,
+            provider=self.provider,
             base_url=self.base_url,
             api_key_env=self.api_key_env,
             timeout=self.timeout,
@@ -208,9 +208,9 @@ class _ToolApprovalConfig(_Settings):
 
 
 class _DockerSandboxConfig(_Settings):
-    image: Name = DEFAULT_IMAGE
-    timeout_seconds: PositiveInt = DEFAULT_TIMEOUT_SECONDS
-    max_output_bytes: PositiveInt = DEFAULT_MAX_OUTPUT_BYTES
+    image: Name = DEFAULT_DOCKER_IMAGE
+    timeout_seconds: PositiveInt = DEFAULT_DOCKER_TIMEOUT_SECONDS
+    max_output_bytes: PositiveInt = DEFAULT_DOCKER_MAX_OUTPUT_BYTES
 
 
 type CallCount = Annotated[int, Field(ge=0)]

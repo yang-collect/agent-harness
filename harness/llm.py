@@ -1,14 +1,14 @@
 """根据协议与连接配置构建 LangChain 聊天模型。"""
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from math import isfinite
 from os import getenv
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
+
+from ._internal import MODEL_NAME_METADATA_KEY, MODEL_PROVIDER_METADATA_KEY
+from ._internal.llm_config import LLMConfig
 
 __all__ = ["ChatModelAdapter", "LLMConfig", "create_chat_model"]
 
@@ -41,48 +41,6 @@ _PROVIDER_CONNECTION_ALIASES = {
     "openai": {"openai_api_key", "openai_api_base", "request_timeout"},
     "anthropic": {"anthropic_api_key", "anthropic_api_url", "default_request_timeout"},
 }
-
-
-@dataclass(frozen=True, slots=True)
-class LLMConfig:
-    """选择聊天 API 协议,并携带其连接与模型设置。"""
-
-    protocol: str
-    model: str
-    base_url: str | None = None
-    api_key: str | None = field(default=None, repr=False)
-    api_key_env: str | None = None
-    timeout: float | None = None
-    max_retries: int | None = None
-    options: Mapping[str, Any] = field(default_factory=dict, repr=False)
-
-    def __post_init__(self) -> None:
-        if not self.protocol.strip() or not self.model.strip():
-            raise ValueError("protocol and model must be non-empty")
-        if self.api_key is not None and self.api_key_env is not None:
-            raise ValueError("Use only one of api_key and api_key_env")
-        if self.api_key is not None and not self.api_key.strip():
-            raise ValueError("api_key must be non-empty")
-        if self.api_key_env is not None and not self.api_key_env.strip():
-            raise ValueError("api_key_env must be non-empty")
-        if self.timeout is not None and (
-            not isfinite(self.timeout) or self.timeout <= 0
-        ):
-            raise ValueError("timeout must be a finite positive number")
-        if self.max_retries is not None and self.max_retries < 0:
-            raise ValueError("max_retries must be non-negative")
-        if self.base_url is not None:
-            url = urlsplit(self.base_url)
-            if (
-                url.scheme not in {"http", "https"}
-                or not url.hostname
-                or url.username is not None
-                or url.query
-                or url.fragment
-            ):
-                raise ValueError(
-                    "base_url must be an HTTP(S) URL without credentials, query, or fragment"
-                )
 
 
 class ChatModelAdapter(Protocol):
@@ -141,14 +99,18 @@ def create_chat_model(
         if value is not None
     )
     if builtin is not None:
-        return init_chat_model(
+        model = init_chat_model(
             config.model, model_provider=provider, **protocol_options, **options
         )
+    else:
+        assert adapter is not None
+        model = adapter(model=config.model, **options)
+        if not isinstance(model, BaseChatModel):
+            raise TypeError(
+                f"LLM adapter for {config.protocol!r} must return a BaseChatModel"
+            )
 
-    assert adapter is not None
-    model = adapter(model=config.model, **options)
-    if not isinstance(model, BaseChatModel):
-        raise TypeError(
-            f"LLM adapter for {config.protocol!r} must return a BaseChatModel"
-        )
-    return model
+    metadata = {**(model.metadata or {}), MODEL_NAME_METADATA_KEY: config.model}
+    if config.provider is not None:
+        metadata[MODEL_PROVIDER_METADATA_KEY] = config.provider
+    return model.model_copy(update={"metadata": metadata})
