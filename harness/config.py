@@ -168,13 +168,40 @@ class MCPToolConfig(_Settings):
     alias: MCPToolAlias
 
 
+class TelemetryConfig(_Settings):
+    endpoint: NonBlank | None = None
+    protocol: Literal["http/protobuf"] = "http/protobuf"
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        url = urlsplit(value)
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+            or any(character.isspace() for character in value)
+        ):
+            raise ValueError(
+                "endpoint must be an HTTP(S) URL without credentials, query or fragment"
+            )
+        if url.port == 0:
+            raise ValueError("endpoint must specify a valid port")
+        return value
+
+
 class GlobalConfig(_Settings):
-    """定义模型、Nacos 端点、MCP 服务和子 Agent。"""
+    """定义模型、Nacos 端点、MCP 服务、子 Agent 和观测配置。"""
 
     models: dict[Name, ModelConfig] = Field(default_factory=dict)
     cloud: _CloudConfig = Field(default_factory=_CloudConfig)
     subagents: dict[Name, _SubagentConfig] = Field(default_factory=dict)
     mcp_servers: dict[MCPToolAlias, MCPServerConfig] = Field(default_factory=dict)
+    telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
 
 
 class _ResourceVersion(_Settings):

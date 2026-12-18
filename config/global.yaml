@@ -8,6 +8,10 @@ models:
     timeout: 45
     max_retries: 1
 
+telemetry:
+  endpoint: http://127.0.0.1:4318
+  protocol: http/protobuf
+
 mcp_servers:
   langchain_docs:
     transport: streamable_http
