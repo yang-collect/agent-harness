@@ -10,10 +10,16 @@ from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
-from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Interrupt, StateSnapshot
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from harness._internal import (
+    LC_SOURCE_METADATA_KEY,
+    LC_SOURCE_SUMMARIZATION,
+    REQUEST_ID_CONFIG_KEY,
+    TURN_ID_CONFIG_KEY,
+)
+from harness.agents.execution import AgentGraph
 from harness.documents import DocumentPipeline
 
 from .chat_messages import (
@@ -169,7 +175,8 @@ def _record_messages(session: Session, values: dict[str, Any]) -> None:
             continue
         match message:
             case HumanMessage() if (
-                message.additional_kwargs.get("lc_source") != "summarization"
+                message.additional_kwargs.get(LC_SOURCE_METADATA_KEY)
+                != LC_SOURCE_SUMMARIZATION
             ):
                 text, attachments = read_user_message(message)
                 item = {"role": "user", "text": text}
@@ -209,7 +216,7 @@ class WorkspaceSessions:
 
     def __init__(
         self,
-        graph: CompiledStateGraph,
+        graph: AgentGraph,
         documents: DocumentPipeline | None = None,
         *,
         document_requests: DocumentRequests | None = None,
@@ -289,7 +296,10 @@ class WorkspaceSessions:
         config = session.config
         request_id = uuid4()
         config["configurable"].update(
-            harness_turn_id=str(session.turn_id), harness_request_id=str(request_id)
+            {
+                TURN_ID_CONFIG_KEY: str(session.turn_id),
+                REQUEST_ID_CONFIG_KEY: str(request_id),
+            }
         )
         terminal: SessionEvent | None = None
         try:

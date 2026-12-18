@@ -21,7 +21,9 @@ from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from harness.agents.configured import _BUILTIN_TOOLS
+from harness.documents import AttachmentText
 from server.app import create_app
+from server.chat_messages import ChatAttachment, chat_attachment_message
 
 
 def parse_events(chunk):
@@ -164,11 +166,9 @@ class ServerTests(IsolatedAsyncioTestCase):
     async def test_summary_preserves_display_history_and_attachment_versions(self):
         pipeline = SimpleNamespace(
             run_once=lambda: False,
-            read_generation=lambda *args, **kwargs: {
-                "metadata": {"title": "附件"},
-                "markdown": "附件正文",
-                "image_ocr": [],
-            },
+            read_attachment_text=lambda *args, **kwargs: AttachmentText(
+                "附件", "附件正文", False
+            ),
         )
         attachment = {"document_id": "a" * 32, "generation": "original"}
         with TemporaryDirectory() as directory:
@@ -214,11 +214,9 @@ class ServerTests(IsolatedAsyncioTestCase):
     async def test_demo_remembers_an_attachment_only_message(self):
         pipeline = SimpleNamespace(
             run_once=lambda: False,
-            read_generation=lambda *args, **kwargs: {
-                "metadata": {"title": "Guide.pdf"},
-                "markdown": "Attachment body",
-                "image_ocr": [],
-            },
+            read_attachment_text=lambda *args, **kwargs: AttachmentText(
+                "Guide.pdf", "Attachment body", False
+            ),
         )
         app = create_app(documents=pipeline)
         attachment = {"document_id": "b" * 32, "generation": "one"}
@@ -238,6 +236,44 @@ class ServerTests(IsolatedAsyncioTestCase):
             messages[0]["attachments"], [{**attachment, "title": "Guide.pdf"}]
         )
         self.assertIn("Guide.pdf", messages[-1]["text"])
+
+    def test_attachment_message_distributes_remaining_budget_and_preserves_references(
+        self,
+    ):
+        received = []
+
+        def read(scope, document, generation, *, max_chars):
+            received.append((scope, document, generation, max_chars))
+            body = "短正文" if generation == "first" else "😀" * 50_000
+            return AttachmentText(generation, body[:max_chars], len(body) > max_chars)
+
+        attachments = [
+            ChatAttachment(document_id="a" * 32, generation=generation)
+            for generation in ("first", "second", "third")
+        ]
+        message = chat_attachment_message(
+            SimpleNamespace(read_attachment_text=read),
+            None,
+            [*attachments, attachments[0]],
+        )
+        self.assertEqual([call[-1] for call in received], [16_000, 23_998, 23_999])
+        self.assertEqual(message.text.count("😀") + len("短正文"), 48_000)
+        self.assertEqual(message.text.count("[附件正文已截取]"), 2)
+        self.assertEqual(
+            message.response_metadata["workspace_attachments"],
+            [{**item.model_dump(), "title": item.generation} for item in attachments],
+        )
+
+    async def test_chat_attachment_without_document_service_returns_503(self):
+        session = (await self.client.post("/api/sessions")).json()["id"]
+        response = await self.client.post(
+            f"/api/sessions/{session}/run",
+            json={
+                "attachments": [{"document_id": "a" * 32, "generation": "unavailable"}]
+            },
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("文档服务尚未启用", response.json()["detail"])
 
     async def test_queued_document_submit_rechecks_worker_before_writing(self):
         worker_stopped = Event()
@@ -779,7 +815,9 @@ class ServerTests(IsolatedAsyncioTestCase):
             await lifespan.__aenter__()
             try:
                 if mode == "crash":
-                    async with asyncio.timeout(3):
+                    # 崩溃后按预算重启 3 次(间隔见 _RESTART_DELAY_SECONDS 补丁),
+                    # 预算耗尽才置位 stopped,等待窗口需覆盖 4 次子进程拉起。
+                    async with asyncio.timeout(15):
                         while not app.state.document_worker_stopped.is_set():
                             await asyncio.sleep(0.01)
                 elif mode == "stubborn-adapter":
@@ -860,6 +898,8 @@ class ServerTests(IsolatedAsyncioTestCase):
                 0.8 if mode == "normal" else 0.1,
             ),
             patch("server.document_worker._TERMINATE_TIMEOUT", 0.35),
+            patch("server.document_worker._RESTART_DELAY_SECONDS", 0.2),
+            patch("server.document_worker._RESTART_RESET_SECONDS", 3600.0),
         ):
             await asyncio.to_thread(main)
 

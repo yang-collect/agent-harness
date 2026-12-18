@@ -15,6 +15,8 @@ from langchain_core.messages import (
 )
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
+from harness._internal import LC_SOURCE_METADATA_KEY, LC_SOURCE_SUMMARIZATION
+
 from .chat_messages import read_user_message, user_message_title
 
 
@@ -104,7 +106,8 @@ class DemoModel(BaseChatModel):
                     user_message_title(item)
                     for item in reversed(messages[:-1])
                     if isinstance(item, HumanMessage)
-                    and item.additional_kwargs.get("lc_source") != "summarization"
+                    and item.additional_kwargs.get(LC_SOURCE_METADATA_KEY)
+                    != LC_SOURCE_SUMMARIZATION
                 ),
                 None,
             )

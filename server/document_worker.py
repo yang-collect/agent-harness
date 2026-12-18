@@ -8,20 +8,23 @@ import signal
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, closing, suppress
 from dataclasses import dataclass, field
-from multiprocessing.connection import Connection, wait
+from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from threading import Event
+from time import monotonic
 
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
-from harness.documents import Adapters, DocumentPipeline
-from harness.documents.adapters import chat_adapters, tesseract_ocr
-from harness.documents.ocr import (
+from harness.documents import (
+    Adapters,
+    DocumentPipeline,
+    chat_adapters,
     oxr_parser,
     paddleocr_hybrid_parser,
     paddleocr_image_ocr,
     paddleocr_parser,
+    tesseract_ocr,
 )
 from harness.llm import LLMConfig, create_chat_model
 
@@ -30,6 +33,11 @@ _STARTUP_TIMEOUT = 10
 _GRACEFUL_TIMEOUT = 5
 _TERMINATE_TIMEOUT = 2
 _CHECK_INTERVAL = 0.05
+# 子进程意外退出后的自动重启预算:连续快速退出超过上限则放弃,
+# 维持"worker 停止后写接口 503"的既有对外语义;稳定运行一段时间后重新计满。
+_RESTART_LIMIT = 3
+_RESTART_DELAY_SECONDS = 5.0
+_RESTART_RESET_SECONDS = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,38 +175,90 @@ def _signal_worker(process: BaseProcess, *, force: bool = False) -> None:
 async def document_worker_process(config: DocumentWorkerConfig) -> AsyncIterator[Event]:
     stopped = Event()
     context = multiprocessing.get_context("spawn")
-    parent, child = context.Pipe()
-    # spawn 经内部管道传输配置，子进程的命令行只包含启动器参数。
-    process = context.Process(
-        target=_run_worker, args=(config, child), name="document-worker"
-    )
+    process: BaseProcess | None = None
+    parent: Connection | None = None
+    started_at = 0.0
+    exits = 0
+    shutting_down = False
 
-    async def watch_exit() -> None:
-        await asyncio.to_thread(wait, [process.sentinel])
-        stopped.set()
+    async def start_worker() -> None:
+        nonlocal process, parent, started_at
+        pipe_parent, pipe_child = context.Pipe()
+        # spawn 经内部管道传输配置，子进程的命令行只包含启动器参数。
+        candidate = context.Process(
+            target=_run_worker, args=(config, pipe_child), name="document-worker"
+        )
+        candidate.start()
+        pipe_child.close()
+        # 先登记进程再等就绪:启动超时或失败时,退出路径才能对其发信号并回收,
+        # 否则仍在启动中的子进程会脱离管理,变成孤儿并在解释器退出时卡住。
+        process, parent = candidate, pipe_parent
+        await _await_ready(candidate, pipe_parent)
+        started_at = monotonic()
+
+    async def supervise() -> None:
+        """监视子进程退出并有限重启;预算耗尽后置位 stopped,交由 503 语义兜底。"""
+        nonlocal exits, process, parent
+        while not shutting_down:
+            current = process
+            if current is None:
+                return
+            if current.exitcode is None:
+                await asyncio.sleep(_CHECK_INTERVAL)
+                continue
+            # 稳定运行足够久后重新计满,长期运行中的偶发崩溃仍可重启。
+            if monotonic() - started_at >= _RESTART_RESET_SECONDS:
+                exits = 0
+            exits += 1
+            if exits > _RESTART_LIMIT:
+                _LOGGER.error(
+                    "Document worker exited %d times in quick succession; "
+                    "leaving it stopped",
+                    exits,
+                )
+                stopped.set()
+                return
+            _LOGGER.warning(
+                "Document worker exited unexpectedly; restarting (%d of %d)",
+                exits,
+                _RESTART_LIMIT,
+            )
+            await asyncio.sleep(_RESTART_DELAY_SECONDS)
+            if shutting_down:
+                return
+            current.join()
+            current.close()
+            parent.close()
+            try:
+                await start_worker()
+            except (RuntimeError, OSError) as error:
+                # 启动超时或无法创建进程:按不可用处理,保持与 worker 停止一致的对外语义。
+                _LOGGER.error(
+                    "Document worker restart failed (%s)", type(error).__name__
+                )
+                stopped.set()
+                return
 
     watcher = None
     ready = False
     try:
-        process.start()
-        child.close()
-        await _await_ready(process, parent)
+        await start_worker()
         ready = True
-        if process.exitcode is not None:
-            stopped.set()
-        watcher = asyncio.create_task(watch_exit())
+        watcher = asyncio.create_task(supervise())
         yield stopped
     finally:
+        shutting_down = True
         stopped.set()
-        parent.close()
-        child.close()
-        if process.pid is not None:
+        if watcher is not None:
+            # 监督循环按检查间隔感知停止标记,会立即返回。
+            await watcher
+        if process is not None and process.pid is not None:
+            if parent is not None:
+                parent.close()
             if not ready or not await _await_exit(process, _GRACEFUL_TIMEOUT):
                 _signal_worker(process)
                 if not await _await_exit(process, _TERMINATE_TIMEOUT):
                     _signal_worker(process, force=True)
                     await _await_exit(process, _TERMINATE_TIMEOUT)
-            if watcher is not None:
-                await watcher
             await asyncio.to_thread(process.join)
-        process.close()
+            process.close()

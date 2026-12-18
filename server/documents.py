@@ -14,8 +14,13 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from starlette.concurrency import run_in_threadpool
 
-from harness.documents import DocumentPipeline, PipelineError, Scope, Source
-from harness.documents.parsing import canonical_format
+from harness.documents import (
+    DocumentPipeline,
+    PipelineError,
+    Scope,
+    Source,
+    canonical_format,
+)
 
 from .chat_messages import MAX_CHAT_ATTACHMENTS
 
@@ -331,7 +336,6 @@ def document_router(pipeline: DocumentPipeline, io: DocumentRequests) -> APIRout
         document_id: str,
         request: Request,
         generation: str | None = None,
-        include_details: bool = True,
     ):
         result = await io.run(
             _call,
@@ -339,8 +343,33 @@ def document_router(pipeline: DocumentPipeline, io: DocumentRequests) -> APIRout
             scope(tenant, knowledge_base),
             document_id,
             generation,
-            include_details=include_details,
         )
+        return add_asset_urls(result, request, tenant, knowledge_base, document_id)
+
+    @router.get("/{document_id}/preview")
+    async def preview(
+        tenant: str,
+        knowledge_base: str,
+        document_id: str,
+        request: Request,
+        generation: str | None = None,
+    ):
+        result = await io.run(
+            _call,
+            pipeline.read_preview,
+            scope(tenant, knowledge_base),
+            document_id,
+            generation,
+        )
+        return add_asset_urls(result, request, tenant, knowledge_base, document_id)
+
+    def add_asset_urls(
+        result: dict,
+        request: Request,
+        tenant: str,
+        knowledge_base: str,
+        document_id: str,
+    ) -> dict:
         for asset in result["assets"]:
             path = request.url_for(
                 "document_asset",

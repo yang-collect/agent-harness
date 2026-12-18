@@ -57,22 +57,16 @@ def chat_attachment_message(
     files = []
     remaining = _CHAT_ATTACHMENT_CHARS
     for index, (document_id, generation) in enumerate(refs):
-        result = pipeline.read_generation(
+        limit = remaining // (len(refs) - index)
+        result = pipeline.read_attachment_text(
             CHAT_DOCUMENT_SCOPE,
             document_id,
             generation,
-            include_details=False,
+            max_chars=limit,
         )
-        title = result["metadata"].get("title") or "未命名文档"
-        content = "\n\n".join(
-            text.strip()
-            for text in [result["markdown"], *result["image_ocr"]]
-            if text.strip()
-        )
-        limit = remaining // (len(refs) - index)
-        excerpt = content[:limit]
+        title, excerpt = result.title, result.text
         remaining -= len(excerpt)
-        if len(excerpt) < len(content):
+        if result.truncated:
             excerpt += "\n\n[附件正文已截取]"
         blocks.append(
             {

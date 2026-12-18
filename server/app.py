@@ -24,6 +24,7 @@ from opentelemetry._logs import Logger
 from opentelemetry.trace import Tracer
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
+from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
 from harness.agents.configured import aopen_agent
@@ -257,6 +258,13 @@ def create_app(
         return JSONResponse(
             {"detail": str(error)}, status_code=_SESSION_ERROR_STATUS[type(error)]
         )
+
+    @app.exception_handler(ClientDisconnect)
+    async def client_disconnect(
+        _request: Request, _error: ClientDisconnect
+    ) -> Response:
+        # 客户端已断开，响应无法送达；按约定码收尾，避免 500 噪音。
+        return Response(status_code=499)
 
     def sessions() -> WorkspaceSessions:
         return app.state.sessions
