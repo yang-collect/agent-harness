@@ -1,6 +1,5 @@
 """文档库的 SQLAlchemy 连接池与事务边界。"""
 
-import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -9,21 +8,7 @@ from sqlalchemy import Connection, Engine, create_engine, func, inspect, select
 from sqlalchemy.schema import CreateIndex, CreateSchema, CreateTable
 
 from .schema import documents, metadata
-from .types import Scope
-
-
-def dump(value) -> str:
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-
-
-def scope_key(scope: Scope) -> str:
-    return dump([scope.tenant, scope.knowledge_base])
+from .types import Scope, scope_key
 
 
 def postgres_engine(dsn: str) -> Engine:
@@ -96,10 +81,10 @@ class Store:
         """串行化同一 schema 和范围内的提交、查重与重解析。"""
         self._lock(conn, f"harness:documents:scope:{self.schema}:{key}")
 
-
-def lock_document(conn: Connection, scope: Scope, document_id: str) -> None:
-    conn.execute(
-        select(documents.c.id)
-        .where(documents.c.scope == scope_key(scope), documents.c.id == document_id)
-        .with_for_update()
-    )
+    @staticmethod
+    def lock_document(conn: Connection, scope: Scope, document_id: str) -> None:
+        conn.execute(
+            select(documents.c.id)
+            .where(documents.c.scope == scope_key(scope), documents.c.id == document_id)
+            .with_for_update()
+        )

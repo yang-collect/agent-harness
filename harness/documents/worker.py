@@ -5,10 +5,10 @@ import logging
 import re
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import asdict
 from hashlib import sha256
 from threading import Event, Thread
-from typing import TYPE_CHECKING
 
 from sqlalchemy import Text, and_, any_, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY, insert
@@ -16,7 +16,8 @@ from sqlalchemy.exc import DataError, DBAPIError, NoResultFound, OperationalErro
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from .chunking import fit_chunk, make_chunks
-from .index import PostgresIndex
+from .fetch import Download
+from .index import delete_index_generations
 from .markdown_links import link_ranges
 from .parsing import (
     EvidenceResolver,
@@ -30,70 +31,46 @@ from .schema import (
     assets as asset_table,
 )
 from .schema import (
-    attempts,
-    documents,
-    image_actions,
-    index_items,
-    sources,
-    task_outputs,
-)
-from .schema import (
     chunks as chunk_table,
 )
 from .schema import (
     generations as generation_table,
 )
 from .schema import (
+    image_actions,
+    index_items,
+    retired_index_generations,
+    task_outputs,
+)
+from .schema import (
     tasks as task_table,
 )
-from .store import dump, lock_document, scope_key
+from .store import Store
 from .text import normalize_document_text
 from .types import (
+    Adapters,
     Asset,
     Chunk,
+    Index,
     IndexItem,
     Observation,
     OcrLine,
+    Parser,
     PipelineError,
-    Scope,
     Snapshot,
+    dump,
 )
-
-if TYPE_CHECKING:
-    from .pipeline import DocumentPipeline
+from .workflow import UNSETTLED_TASKS, DocumentWorkflow, Lease, LeaseLost
 
 _LOGGER = logging.getLogger(__name__)
-_CURRENT_TASKS = task_table.join(attempts).join(
-    documents, documents.c.current_attempt == attempts.c.id
-)
 _ASSET_REF = re.compile(r"\(asset://([\w.~\-]+)\)")
 _URL = re.compile(r"<https?://[^<>\n]++>|(?:https?://|asset://)\S++")
 _WORD = re.compile(r"\w")
-
-
-class LeaseLost(Exception):
-    # 任务已失去提交资格，由当前持有者或过期处理流程结算。
-    pass
-
-
-@dataclass
-class Lease:
-    attempt: str
-    key: str
-    stage: str
-    epoch: int
-    deliveries: int
-    document: str
-    scope: Scope
-    title: str
-    revision: int | None
-    config: dict
-    payload: object
-
-    @property
-    def generation(self) -> str:
-        """主任务每次认领使用单独的版本 ID，隔离不同投递的暂存结果。"""
-        return f"{self.attempt}-{self.epoch}"
+# 外部索引退役记录的保留期:保留期内按清理间隔重复删除迟到写入,到期移除记录。
+_RETIRED_INDEX_RETENTION_SECONDS = 24 * 60 * 60
+# 渲染扫描页封顶 2400px,PNG 上界远低于此值;单独放宽限额,
+# 避免调小的原件限额把高分辨率扫描页整篇判为 source_too_large。
+_GENERATED_ASSET_BYTES = 64 * 1024 * 1024
 
 
 def _error(error: Exception, stage: str) -> PipelineError:
@@ -158,99 +135,55 @@ def _has_text(body: str) -> bool:
 
 
 class Worker:
-    def __init__(self, pipeline: "DocumentPipeline") -> None:
-        self.pipeline = pipeline
-        self.store = pipeline.store
-        self.index = pipeline.index
-        self.adapters = pipeline.adapters
+    def __init__(
+        self,
+        *,
+        workflow: DocumentWorkflow,
+        store: Store,
+        index: Index | None,
+        adapters: Adapters,
+        parsers: Mapping[tuple[str, str], Parser],
+        select_parser: Callable[[str, dict], dict],
+        fetch: Callable[[str], Download],
+        max_source_bytes: int,
+    ) -> None:
+        self.workflow = workflow
+        self.store = store
+        self.index = index
+        self.adapters = adapters
+        self.parsers = parsers
+        self.select_parser = select_parser
+        self.fetch = fetch
+        self.max_source_bytes = max_source_bytes
         self._next_cleanup = 0.0
-
-    def _assert_lease(
-        self, conn, lease: Lease, *, lock: bool = True, heartbeat: bool = False
-    ):
-        """发布前校验轮次、原件与租约。续租允许内存中的快照版本稍后更新。"""
-        if lock:
-            lock_document(conn, lease.scope, lease.document)
-        now = self.pipeline._now(conn)
-        query = (
-            select(
-                documents.c.active_generation,
-                attempts.c.resolved_parser,
-                attempts.c.remote_source,
-                attempts.c.stage,
-                task_table.c.lease_until,
-            )
-            .select_from(_CURRENT_TASKS)
-            .where(
-                task_table.c.attempt_id == lease.attempt,
-                task_table.c.key == lease.key,
-                task_table.c.state == "running",
-                task_table.c.lease_epoch == lease.epoch,
-                task_table.c.lease_until > now,
-                documents.c.id == lease.document,
-                documents.c.id == attempts.c.document_id,
-                documents.c.scope == scope_key(lease.scope),
-                documents.c.latest_source_revision.is_not_distinct_from(
-                    attempts.c.source_revision
-                ),
-                attempts.c.status.in_(("processing", "finalizing")),
-            )
-        )
-        if not heartbeat:
-            query = query.where(
-                attempts.c.source_revision.is_not_distinct_from(lease.revision)
-            )
-        row = conn.execute(query).mappings().one_or_none()
-        if row is None:
-            raise LeaseLost
-        return row
 
     def _reap_expired(self) -> None:
         with self.store.transaction() as conn:
-            now = self.pipeline._now(conn)
-            expired = (
-                conn.execute(
-                    select(
-                        task_table.c.attempt_id,
-                        task_table.c.key,
-                        documents.c.id.label("document_id"),
-                    )
-                    .select_from(_CURRENT_TASKS)
-                    .where(
-                        task_table.c.state == "running", task_table.c.lease_until <= now
-                    )
-                    .order_by(task_table.c.lease_until)
-                    .limit(100)
-                    .with_for_update(of=documents, skip_locked=True)
-                )
-                .mappings()
-                .all()
-            )
+            now = self.workflow.now(conn)
+            expired = self.workflow.expired_tasks(conn, now)
             for candidate in expired:
-                # 用锁定文档后的新快照读取任务，包含刚提交的续租与结算。
-                row = (
-                    conn.execute(
-                        select(
-                            task_table,
-                            attempts.c.effective_config,
-                            attempts.c.stage.label("attempt_stage"),
-                            documents.c.active_generation,
-                        )
-                        .select_from(_CURRENT_TASKS)
-                        .where(
-                            documents.c.id == candidate["document_id"],
-                            task_table.c.attempt_id == candidate["attempt_id"],
-                            task_table.c.key == candidate["key"],
-                            task_table.c.state == "running",
-                            task_table.c.lease_until <= now,
-                        )
-                    )
-                    .mappings()
-                    .one_or_none()
-                )
+                row = self.workflow.expired_task(conn, candidate, now)
                 if row is None:
                     continue
-                config = json.loads(row["effective_config"])
+                try:
+                    config = json.loads(row["effective_config"])
+                except ValueError:
+                    # 认领路径已拒绝无法解析的任务;此处兜底直接结算,避免收割崩溃。
+                    problem = PipelineError(
+                        "invalid_payload", "Task state could not be parsed"
+                    ).as_dict(row["attempt_stage"])
+                    self.workflow.settle_task(
+                        conn, row["attempt_id"], row["key"], "failed", problem
+                    )
+                    if row["stage"] == "main":
+                        self.workflow.set_attempt_state(
+                            conn,
+                            row["attempt_id"],
+                            "failed",
+                            problem["stage"],
+                            problem,
+                        )
+                    continue
                 error_stage = (
                     row["attempt_stage"] if row["stage"] == "main" else row["stage"]
                 )
@@ -270,104 +203,18 @@ class Worker:
     def _claim(self, stage: str | None) -> Lease | None:
         self._reap_expired()
         with self.store.transaction() as conn:
-            due = (
-                select(
-                    task_table,
-                    attempts.c.document_id,
-                    attempts.c.source_revision,
-                    attempts.c.effective_config,
-                    documents.c.scope,
-                    documents.c.title,
-                )
-                .select_from(_CURRENT_TASKS)
-                .where(
-                    task_table.c.state == "queued",
-                    attempts.c.status.in_(("pending", "processing", "finalizing")),
-                )
-                .order_by(
-                    task_table.c.next_run_at, task_table.c.attempt_id, task_table.c.key
-                )
-                .limit(1)
-            )
-            if stage is not None:
-                due = due.where(task_table.c.stage == stage)
-            # 所有状态变更先锁文档，认领时跳过已有写事务的文档。
-            candidate = conn.scalar(
-                due.with_only_columns(documents.c.id)
-                .where(task_table.c.next_run_at <= self.pipeline._now(conn))
-                .with_for_update(of=documents, skip_locked=True)
-            )
-            if candidate is None:
-                return None
-            now = self.pipeline._now(conn)
-            task = (
-                conn.execute(
-                    due.where(
-                        documents.c.id == candidate, task_table.c.next_run_at <= now
-                    )
-                )
-                .mappings()
-                .one_or_none()
-            )
-            if task is None:
-                return None
-            config = json.loads(task["effective_config"])
-            conn.execute(
-                task_table.update()
-                .where(
-                    task_table.c.attempt_id == task["attempt_id"],
-                    task_table.c.key == task["key"],
-                )
-                .values(
-                    state="running",
-                    deliveries=task_table.c.deliveries + 1,
-                    lease_epoch=task_table.c.lease_epoch + 1,
-                    lease_until=now + config["tasks"]["lease_seconds"],
-                    error=None,
-                )
-            )
-            if task["stage"] == "main":
-                conn.execute(
-                    attempts.update()
-                    .where(attempts.c.id == task["attempt_id"])
-                    .values(
-                        status="processing", stage="parsing", error=None, updated_at=now
-                    )
-                )
-            return Lease(
-                task["attempt_id"],
-                task["key"],
-                task["stage"],
-                task["lease_epoch"] + 1,
-                task["deliveries"] + 1,
-                task["document_id"],
-                Scope(*json.loads(task["scope"])),
-                task["title"],
-                task["source_revision"],
-                config,
-                json.loads(task["payload"] or "null"),
-            )
+            return self.workflow.claim_task(conn, stage)
 
     def _heartbeat(self, lease: Lease, stopped: Event) -> None:
         interval = min(20, lease.config["tasks"]["lease_seconds"] / 3)
         while not stopped.wait(interval):
             try:
                 with self.store.transaction() as conn:
-                    row = self._assert_lease(conn, lease, heartbeat=True)
-                    deadline = (
-                        self.pipeline._now(conn)
-                        + lease.config["tasks"]["lease_seconds"]
-                    )
-                    if row["lease_until"] < deadline:
-                        conn.execute(
-                            task_table.update()
-                            .where(
-                                task_table.c.attempt_id == lease.attempt,
-                                task_table.c.key == lease.key,
-                            )
-                            .values(lease_until=deadline)
-                        )
+                    self.workflow.renew_lease(conn, lease)
             except LeaseLost:
+                _LOGGER.debug(
+                    "Document task %s lease lost during heartbeat", lease.key
+                )
                 return
             except (DBAPIError, PoolTimeout):
                 _LOGGER.exception("Failed to renew document task lease")
@@ -390,7 +237,11 @@ class Worker:
             else:
                 self._enrich(lease)
         except LeaseLost:
-            pass
+            _LOGGER.debug(
+                "Document task %s lease lost while executing %s",
+                lease.key,
+                lease.stage,
+            )
         except Exception as error:  # noqa: BLE001 - persist adapter failures at the worker boundary
             self._fail(lease, error)
         finally:
@@ -401,40 +252,18 @@ class Worker:
 
     def _phase(self, lease: Lease, stage: str) -> None:
         with self.store.transaction() as conn:
-            self._assert_lease(conn, lease)
-            conn.execute(
-                attempts.update()
-                .where(attempts.c.id == lease.attempt)
-                .values(stage=stage, updated_at=self.pipeline._now(conn))
-            )
+            self.workflow.set_phase(conn, lease, stage)
 
     def _snapshot(self, lease: Lease) -> tuple[Snapshot, dict]:
         """复用已保存的原件与解析器版本，首次下载后先持久化再解析。"""
         with self.store.transaction(write=False) as conn:
-            active = self._assert_lease(conn, lease, lock=False)
-            resolved = json.loads(active["resolved_parser"] or "null")
-            if lease.revision is not None:
-                source = (
-                    conn.execute(
-                        select(sources).where(
-                            sources.c.document_id == lease.document,
-                            sources.c.revision == lease.revision,
-                        )
-                    )
-                    .mappings()
-                    .one()
-                )
-                return Snapshot(
-                    source["revision"],
-                    source["kind"],
-                    source["format"],
-                    source["data"],
-                    source["url"],
-                ), resolved
-            remote = json.loads(active["remote_source"])
-        download = self.pipeline.fetch(remote["url"])
+            snapshot, resolved_or_remote = self.workflow.snapshot_input(conn, lease)
+        if snapshot is not None:
+            return snapshot, resolved_or_remote
+        remote = resolved_or_remote
+        download = self.fetch(remote["url"])
         raw = download.data
-        if len(raw) > self.pipeline.max_source_bytes:
+        if len(raw) > self.max_source_bytes:
             raise PipelineError(
                 "source_too_large", "Remote source exceeds the byte limit"
             )
@@ -445,42 +274,14 @@ class Worker:
             if remote["format"]
             else detect_format(download, remote["url"])
         )
-        resolved = self.pipeline._parser_selection(fmt, lease.config)
+        resolved = self.select_parser(fmt, lease.config)
         digest = sha256(raw).hexdigest()
         with self.store.transaction() as conn:
-            self._assert_lease(conn, lease)
-            revision = conn.scalar(
-                select(func.coalesce(func.max(sources.c.revision), 0) + 1).where(
-                    sources.c.document_id == lease.document
-                )
+            snapshot = self.workflow.bind_snapshot(
+                conn, lease, remote, fmt, raw, digest, resolved
             )
-            conn.execute(
-                sources.insert().values(
-                    document_id=lease.document,
-                    revision=revision,
-                    kind=remote["kind"],
-                    format=fmt,
-                    data=raw,
-                    url=remote["url"],
-                    content_hash=digest,
-                )
-            )
-            conn.execute(
-                attempts.update()
-                .where(attempts.c.id == lease.attempt)
-                .values(
-                    source_revision=revision,
-                    resolved_parser=dump(resolved),
-                    updated_at=self.pipeline._now(conn),
-                )
-            )
-            conn.execute(
-                documents.update()
-                .where(documents.c.id == lease.document)
-                .values(latest_source_revision=revision)
-            )
-        lease.revision = revision
-        return Snapshot(revision, remote["kind"], fmt, raw, remote["url"]), resolved
+        lease.revision = snapshot.revision
+        return snapshot, resolved
 
     def _fits(self, text: str) -> bool:
         return self.index.count_tokens(text) <= self.index.max_tokens
@@ -517,7 +318,7 @@ class Worker:
         if "error" in resolved:
             problem = resolved["error"]
             raise PipelineError(problem["code"], problem["message"])
-        parser = self.pipeline.parsers.get((resolved["name"], resolved["version"]))
+        parser = self.parsers.get((resolved["name"], resolved["version"]))
         if parser is None:
             raise PipelineError(
                 "invalid_config", "The pinned parser version is unavailable"
@@ -525,8 +326,9 @@ class Worker:
         parsed = normalize(
             parser.read(snapshot),
             snapshot,
-            self.pipeline.fetch,
-            self.pipeline.max_source_bytes,
+            self.fetch,
+            self.max_source_bytes,
+            generated_max_bytes=max(self.max_source_bytes, _GENERATED_ASSET_BYTES),
         )
         self._phase(lease, "chunking")
         chunks, traces = make_chunks(parsed.markdown, lease.config["chunking"])
@@ -566,12 +368,14 @@ class Worker:
                 chunk_id = _chunk_id(generation, piece.kind, seq)
                 if piece.kind == "parent":
                     parents[offset] = chunk_id
+                body = parsed.markdown[slice(*piece.span)]
                 row = {
                     "id": chunk_id,
                     "generation": generation,
                     "kind": piece.kind,
                     "seq": seq,
-                    "body": parsed.markdown[slice(*piece.span)],
+                    "body": body,
+                    "has_text": _has_text(body),
                     "span_start": piece.span[0],
                     "span_end": piece.span[1],
                     "heading_path": dump(piece.heading_path),
@@ -603,7 +407,7 @@ class Worker:
             positions.setdefault(match[1], match.start())
         # 先暂存内容和索引条目标识，索引适配器随后在事务外写入。
         with self.store.transaction() as conn:
-            self._assert_lease(conn, lease)
+            self.workflow.assert_lease(conn, lease)
             conn.execute(
                 generation_table.insert().values(
                     id=generation,
@@ -641,31 +445,7 @@ class Worker:
             self._write_index(lease, items)
         # 整批索引可读后，在一次事务内发布内容、切换版本并安排后续任务。
         with self.store.transaction() as conn:
-            self._assert_lease(conn, lease)
-            now = self.pipeline._now(conn)
-            conn.execute(
-                generation_table.update()
-                .where(generation_table.c.id == generation)
-                .values(published_at=now, index_ready=bool(items))
-            )
-            conn.execute(
-                documents.update()
-                .where(documents.c.id == lease.document)
-                .values(active_generation=generation)
-            )
-            conn.execute(
-                chunk_table.update()
-                .where(chunk_table.c.generation == generation)
-                .values(committed_at=now)
-            )
-            conn.execute(
-                index_items.update()
-                .where(index_items.c.generation == generation)
-                .values(committed=True)
-            )
-            self._settle(
-                conn, lease.attempt, lease.key, "succeeded", result_ref=generation
-            )
+            now = self.workflow.publish(conn, lease, index_ready=bool(items))
             if assets:
                 conn.execute(
                     task_table.insert().values(stage="images"),
@@ -679,7 +459,9 @@ class Worker:
                         for asset in assets
                     ],
                 )
-                self._attempt_state(conn, lease.attempt, "processing", "images")
+                self.workflow.set_attempt_state(
+                    conn, lease.attempt, "processing", "images"
+                )
             else:
                 self._plan_enrichment(conn, lease.attempt, generation, lease.config)
 
@@ -714,38 +496,13 @@ class Worker:
         size = lease.config["index"]["batch_size"]
         for i in range(0, len(items), size):
             with self.store.transaction(write=False) as conn:
-                self._assert_lease(conn, lease, lock=False)
+                self.workflow.assert_lease(conn, lease, lock=False)
             batch = items[i : i + size]
             self.index.upsert(batch)
             if not self.index.verify([item.id for item in batch]):
                 raise PipelineError(
                     "index_not_ready", "Index batch is not readable", retryable=True
                 )
-
-    def _attempt_state(self, conn, attempt, status, stage, error=None):
-        conn.execute(
-            attempts.update()
-            .where(attempts.c.id == attempt)
-            .values(
-                status=status,
-                stage=stage,
-                error=dump(error) if error is not None else None,
-                updated_at=self.pipeline._now(conn),
-            )
-        )
-
-    @staticmethod
-    def _settle(conn, attempt, key, state, error=None, result_ref=None) -> None:
-        conn.execute(
-            task_table.update()
-            .where(task_table.c.attempt_id == attempt, task_table.c.key == key)
-            .values(
-                state=state,
-                lease_until=None,
-                error=dump(error) if error is not None else None,
-                result_ref=result_ref,
-            )
-        )
 
     def _retry_or_fail(
         self, conn, attempt, key, stage, deliveries, config, generation, error
@@ -754,18 +511,11 @@ class Worker:
         if error["retryable"] and deliveries < task["max_deliveries"]:
             delays = task["retry_delay_seconds"]
             delay = delays[min(deliveries - 1, len(delays) - 1)] if delays else 0
-            conn.execute(
-                task_table.update()
-                .where(task_table.c.attempt_id == attempt, task_table.c.key == key)
-                .values(
-                    state="queued",
-                    lease_until=None,
-                    next_run_at=self.pipeline._now(conn) + delay,
-                    error=dump(error),
-                )
-            )
+            self.workflow.requeue_task(conn, attempt, key, delay, error)
             if stage == "main":
-                self._attempt_state(conn, attempt, "processing", error["stage"], error)
+                self.workflow.set_attempt_state(
+                    conn, attempt, "processing", error["stage"], error
+                )
         else:
             result = None
             if stage == "images":
@@ -786,16 +536,18 @@ class Worker:
                     ).as_dict(stage)
                 else:
                     result = key
-            self._settle(conn, attempt, key, "failed", error, result)
+            self.workflow.settle_task(conn, attempt, key, "failed", error, result)
             if stage == "main":
-                self._attempt_state(conn, attempt, "failed", error["stage"], error)
+                self.workflow.set_attempt_state(
+                    conn, attempt, "failed", error["stage"], error
+                )
             else:
                 self._advance(conn, attempt, stage, generation, config)
 
     def _fail(self, lease: Lease, error: Exception) -> None:
         try:
             with self.store.transaction() as conn:
-                row = self._assert_lease(conn, lease)
+                row = self.workflow.assert_lease(conn, lease)
                 stage = row["stage"] if lease.stage == "main" else lease.stage
                 problem = _error(error, stage).as_dict(stage)
                 self._retry_or_fail(
@@ -809,13 +561,17 @@ class Worker:
                     problem,
                 )
         except LeaseLost:
+            _LOGGER.debug(
+                "Document task %s lease lost before failure settlement", lease.key
+            )
             return
         if not isinstance(error, PipelineError):
             _LOGGER.warning(
-                "Document task %s failed during %s (%s)",
+                "Document task %s failed during %s: %s",
                 lease.key,
                 stage,
-                type(error).__name__,
+                problem["message"],
+                exc_info=error,
             )
 
     def _advance(self, conn, attempt, stage, generation, config) -> None:
@@ -826,7 +582,7 @@ class Worker:
                 .where(
                     task_table.c.attempt_id == attempt,
                     task_table.c.stage == stage,
-                    task_table.c.state.in_(("queued", "running")),
+                    task_table.c.state.in_(UNSETTLED_TASKS),
                 )
                 .exists()
             )
@@ -836,7 +592,7 @@ class Worker:
         if stage == "images":
             self._plan_enrichment(conn, attempt, generation, config)
         elif stage == "enrichment":
-            self._attempt_state(conn, attempt, "completed", "done")
+            self.workflow.set_attempt_state(conn, attempt, "completed", "done")
 
     def _plan_enrichment(
         self, conn, attempt: str, generation: str, config: dict
@@ -848,7 +604,6 @@ class Worker:
                 select(
                     chunk_table.c.id,
                     chunk_table.c.kind,
-                    chunk_table.c.body,
                     chunk_table.c.index_ready,
                 )
                 .select_from(chunks_with_assets)
@@ -856,13 +611,13 @@ class Worker:
                     chunk_table.c.generation == generation,
                     chunk_table.c.committed_at.is_not(None),
                     chunk_table.c.kind.in_(("text", "image_ocr")),
+                    # has_text 在块写入时预计算,锁内只做列过滤。
+                    chunk_table.c.has_text,
                 )
                 .order_by(*reading_order())
             ).mappings()
             eligible = [
-                (row["id"], row["kind"], row["index_ready"])
-                for row in rows
-                if _has_text(row["body"])
+                (row["id"], row["kind"], row["index_ready"]) for row in rows
             ]
             ids = [item[0] for item in eligible]
             if ids and settings["summary"]:
@@ -882,7 +637,7 @@ class Worker:
             if settings["graph"]:
                 tasks.extend((f"graph/{chunk_id}", [chunk_id]) for chunk_id in ids)
         if tasks:
-            now = self.pipeline._now(conn)
+            now = self.workflow.now(conn)
             conn.execute(
                 insert(task_table)
                 .values(attempt_id=attempt, stage="enrichment", next_run_at=now)
@@ -891,38 +646,17 @@ class Worker:
                 ),
                 [{"key": key, "payload": dump(payload)} for key, payload in tasks],
             )
-        self._attempt_state(
+        self.workflow.set_attempt_state(
             conn,
             attempt,
             "finalizing" if tasks else "completed",
             "enrichment" if tasks else "done",
         )
 
-    def _published_input(self, conn, lease: Lease, *, lock: bool = True):
-        """将后续任务绑定到其轮次发布的活动版本及原件快照。"""
-        active = self._assert_lease(conn, lease, lock=lock)
-        generation = active["active_generation"]
-        row = (
-            conn.execute(
-                select(generation_table).where(
-                    generation_table.c.id == generation,
-                    generation_table.c.attempt_id == lease.attempt,
-                    generation_table.c.document_id == lease.document,
-                    generation_table.c.source_revision == lease.revision,
-                    generation_table.c.published_at.is_not(None),
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
-        if row is None:
-            raise LeaseLost
-        return row
-
     def _finish(
         self, conn, lease, generation, state, output, error=None, *, publish_items=True
     ):
-        self._published_input(conn, lease)
+        self.workflow.published_input(conn, lease)
         if output is not None:
             conn.execute(
                 task_outputs.insert().values(
@@ -945,7 +679,7 @@ class Worker:
                     .where(generation_table.c.id == generation)
                     .values(index_ready=True)
                 )
-        self._settle(
+        self.workflow.settle_task(
             conn,
             lease.attempt,
             lease.key,
@@ -982,15 +716,24 @@ class Worker:
                     "adapter_unavailable", f"Image {action} adapter is unavailable"
                 )
             value = {"state": "succeeded", "value": transform(function())}
-        except Exception as error:  # noqa: BLE001 - settle actions independently
+        except Exception as error:
+            problem = _error(error, "images").as_dict("images")
+            if not isinstance(error, PipelineError):
+                # 编程错误类异常与适配器故障分开留痕，便于定位代码缺陷。
+                _LOGGER.warning(
+                    "Image action %s failed: %s",
+                    action,
+                    problem["message"],
+                    exc_info=error,
+                )
             value = {
                 "state": "failed",
-                "error": _error(error, "images").as_dict("images"),
+                "error": problem,
             }
         results[action] = value
         if value["state"] == "succeeded" or not value["error"]["retryable"]:
             with self.store.transaction() as conn:
-                self._published_input(conn, lease)
+                self.workflow.published_input(conn, lease)
                 conn.execute(
                     insert(image_actions)
                     .values(
@@ -1004,7 +747,7 @@ class Worker:
 
     def _image(self, lease: Lease) -> None:
         with self.store.transaction(write=False) as conn:
-            generation = self._published_input(conn, lease, lock=False)["id"]
+            generation = self.workflow.published_input(conn, lease, lock=False)["id"]
             row = (
                 conn.execute(
                     select(asset_table).where(
@@ -1122,6 +865,7 @@ class Worker:
             "kind": kind,
             "seq": 0,
             "body": body,
+            "has_text": _has_text(body),
             "span_start": None,
             "span_end": None,
             "heading_path": "[]",
@@ -1147,22 +891,33 @@ class Worker:
 
     def _commit_image_rows(self, conn, generation, rows, indexed) -> None:
         # 并行图片任务可先暂存，再在文档行锁内分配已提交的顺序号。
-        for row in rows:
-            seq = conn.scalar(
-                select(func.count())
-                .select_from(chunk_table)
-                .where(
-                    chunk_table.c.generation == generation,
-                    chunk_table.c.kind == row["kind"],
-                    chunk_table.c.committed_at.is_not(None),
-                )
+        # 顺序号按 (generation, kind) 连续递增:先一次性读取各 kind 已提交的
+        # 基数,再顺序分配,避免每行各做一次 COUNT 扫描。
+        kinds = {row["kind"] for row in rows}
+        counters = (
+            dict(
+                conn.execute(
+                    select(chunk_table.c.kind, func.count())
+                    .where(
+                        chunk_table.c.generation == generation,
+                        chunk_table.c.kind.in_(kinds),
+                        chunk_table.c.committed_at.is_not(None),
+                    )
+                    .group_by(chunk_table.c.kind)
+                ).all()
             )
+            if kinds
+            else {}
+        )
+        now = self.workflow.now(conn)
+        for row in rows:
+            counters[row["kind"]] = counters.get(row["kind"], 0) + 1
             conn.execute(
                 chunk_table.update()
                 .where(chunk_table.c.id == row["id"])
                 .values(
-                    seq=seq,
-                    committed_at=self.pipeline._now(conn),
+                    seq=counters[row["kind"]],
+                    committed_at=now,
                     index_ready=and_(chunk_table.c.index_ready, indexed),
                 )
             )
@@ -1288,7 +1043,7 @@ class Worker:
                 )
             )
         with self.store.transaction() as conn:
-            self._published_input(conn, lease)
+            self.workflow.published_input(conn, lease)
             self._insert_chunks(conn, chunks)
             self._stage_items(conn, lease, items)
         indexed = True
@@ -1307,7 +1062,7 @@ class Worker:
             indexed = False
             errors.append(problem.as_dict("images"))
         with self.store.transaction() as conn:
-            self._published_input(conn, lease)
+            self.workflow.published_input(conn, lease)
             self._commit_image_rows(conn, generation, chunks, indexed)
             state = (
                 "failed"
@@ -1342,7 +1097,7 @@ class Worker:
                 "adapter_unavailable", f"Enrichment adapter is unavailable: {kind}"
             )
         with self.store.transaction(write=False) as conn:
-            generation = self._published_input(conn, lease, lock=False)["id"]
+            generation = self.workflow.published_input(conn, lease, lock=False)["id"]
             rows = conn.execute(
                 select(chunk_table).where(
                     chunk_table.c.id == any_(literal(lease.payload, ARRAY(Text))),
@@ -1395,7 +1150,7 @@ class Worker:
                 value[chunk_id] = unique
         if items:
             with self.store.transaction() as conn:
-                self._published_input(conn, lease)
+                self.workflow.published_input(conn, lease)
                 self._stage_items(conn, lease, items)
             self._write_index(lease, items)
         with self.store.transaction() as conn:
@@ -1412,8 +1167,9 @@ class Worker:
             _LOGGER.exception("Failed to clean staged document results")
 
     def cleanup(self) -> None:
+        self._cleanup_retired_index()
         with self.store.connection() as conn:
-            now = self.pipeline._now(conn)
+            now = self.workflow.now(conn)
             # 租约过期先由认领流程在文档行锁内结算。回收器只处理已失效的认领，
             # 避免把正在提交事务的发布产物判为过期暂存。
             generations = conn.scalars(
@@ -1448,6 +1204,12 @@ class Worker:
                 )
                 .where(
                     generation_table.c.published_at.is_not(None),
+                    ~select(retired_index_generations.c.generation)
+                    .where(
+                        retired_index_generations.c.generation
+                        == index_items.c.generation
+                    )
+                    .exists(),
                     index_items.c.committed.is_(False),
                     index_items.c.cleanup_at <= now,
                     or_(
@@ -1458,8 +1220,8 @@ class Worker:
                 .order_by(index_items.c.cleanup_at, index_items.c.id)
                 .limit(500)
             ).all()
-        persistent_tombstone = self.index is not None and not isinstance(
-            self.index, PostgresIndex
+        persistent_tombstone = (
+            self.index is not None and self.index.external_state
         )
         # 外部索引可能在首次清理之后收到迟到写入，保留标记供后续再次删除。
         for generation in generations:
@@ -1472,9 +1234,7 @@ class Worker:
                     )
                     continue
             with self.store.transaction() as conn:
-                conn.execute(
-                    index_items.delete().where(index_items.c.generation == generation)
-                )
+                delete_index_generations(conn, [generation])
                 conn.execute(
                     chunk_table.delete().where(chunk_table.c.generation == generation)
                 )
@@ -1533,6 +1293,68 @@ class Worker:
                     invalid_task,
                 )
             )
+
+    def _cleanup_retired_index(self) -> None:
+        if self.index is None:
+            return
+        external = self.index.external_state
+        retired = retired_index_generations
+        with self.store.transaction(write=not external) as conn:
+            due = (
+                select(retired)
+                .where(retired.c.next_cleanup_at <= self.workflow.now(conn))
+                .order_by(retired.c.next_cleanup_at, retired.c.generation)
+                .limit(100)
+            )
+            if not external:
+                generations = conn.scalars(
+                    due.with_only_columns(retired.c.generation).with_for_update(
+                        skip_locked=True
+                    )
+                ).all()
+                if generations:
+                    delete_index_generations(conn, generations)
+                    conn.execute(
+                        retired.delete().where(retired.c.generation.in_(generations))
+                    )
+                return
+            candidates = conn.execute(due).all()
+
+        for generation, scheduled, retired_at in candidates:
+            deleted = False
+            try:
+                self.index.delete_generation(generation)
+                deleted = True
+            except Exception:
+                _LOGGER.exception(
+                    "Index cleanup failed for retired generation %s", generation
+                )
+            with self.store.transaction() as conn:
+                now = self.workflow.now(conn)
+                record = retired.update().where(retired.c.generation == generation)
+                if deleted:
+                    # 重复删除成功时延长清理间隔，包括另一 worker 已安排重试的情况。
+                    conn.execute(
+                        record.values(
+                            next_cleanup_at=func.greatest(
+                                retired.c.next_cleanup_at, now + 300
+                            )
+                        )
+                    )
+                    delete_index_generations(conn, [generation])
+                    # 保留期到期后移除登记,不再为该版本持续产生外部删除调用。
+                    if now >= retired_at + _RETIRED_INDEX_RETENTION_SECONDS:
+                        conn.execute(
+                            retired.delete().where(
+                                retired.c.generation == generation
+                            )
+                        )
+                else:
+                    conn.execute(
+                        record.where(retired.c.next_cleanup_at == scheduled).values(
+                            next_cleanup_at=now + 10
+                        )
+                    )
 
 
 def _image_text(value) -> str:

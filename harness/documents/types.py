@@ -1,5 +1,6 @@
 """文档流水线与适配器共用的数据结构。"""
 
+import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -68,6 +69,15 @@ class Snapshot:
     format: str
     data: bytes
     url: str | None = None
+
+
+@dataclass(frozen=True)
+class AttachmentText:
+    """指定发布版本的标题和按字符预算截取的正文。"""
+
+    title: str
+    text: str
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -154,9 +164,15 @@ class IndexItem:
 
 
 class Index(Protocol):
-    """替换索引时实现此接口，候选按分数降序、块 ID 升序输出。"""
+    """替换索引时实现此接口，候选按分数降序、块 ID 升序输出。
+
+    external_state 必须显式声明:True 表示索引在数据库之外维护可检索副本,
+    退役清理走事务外删除加保留期重扫;False 表示与文档库同库,退役在
+    同一事务内清理。默认实现 PostgresIndex 为 False。
+    """
 
     max_tokens: int
+    external_state: bool
 
     def count_tokens(self, text: str) -> int: ...
     def check_quota(self, scope: Scope, items: Sequence[IndexItem]) -> None: ...
@@ -186,3 +202,18 @@ class SplitTrace:
     candidates: list[str]
     rejected: dict[str, str] = field(default_factory=dict)
     selected: str = "recursive"
+
+
+def dump(value) -> str:
+    """跨事务复用的紧凑 JSON 序列化,供暂存状态与任务产物落库。"""
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def scope_key(scope: Scope) -> str:
+    return dump([scope.tenant, scope.knowledge_base])

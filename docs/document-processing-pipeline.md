@@ -18,7 +18,7 @@ sh start.sh
 
 在工作台的对话输入框点击回形针，可一次选择多个文件。选择后立即上传，上传完成后由后台按默认配置解析。解析期间可以输入问题，解析完成后点击发送，附件会与问题一起交给 Agent。只发送附件时，工作台会请求概述文档。点击已发送的文件可查看当时使用的解析版本。对话入口上传的文件保存在 `local/default`。
 
-每条消息最多包含 8 个附件。服务端读取对应版本的 Markdown 和按原文位置排序的图片 OCR 文字，每条消息最多加入 48,000 字符的附件正文。Agent 将问题和正文发送给聊天模型，并流式返回模型的回答。
+每条消息最多包含 8 个附件。服务端按固定发布版本读取 Markdown 和按原文位置排序的图片 OCR 文字。每条消息最多加入 48,000 个正文字符，每个附件平分尚未分配的字符预算，较短附件省下的预算留给后续附件。PostgreSQL 只返回预算内的正文片段及用于判断截断的一个额外字符。Agent 将问题和正文发送给聊天模型，并流式返回模型的回答。
 
 可直接访问 `/documents` 管理文档并切换租户和知识库。需要指定解析器时，在这里选择文件和解析器后点击「开始解析」。正文发布后可以查看 Markdown、图片识别结果和提取资源，也可以打开该版本的原件。
 
@@ -52,7 +52,8 @@ curl -fsS -G "$base/search" --data-urlencode 'query=退款'
 | `POST /{document_id}/attempts/{attempt_id}/cancel` | 取消尚未结束的当前轮次 |
 | `GET /search?query=…&k=10` | 活动版本的 Top K 命中、原块及去重后的上下文 |
 | `GET /evidence?chunk_id=…` | 块证据、原件 URL、定位和回跳链接。PDF 链接打开对应页，`locator.region` 可供阅读器高亮 |
-| `GET /{document_id}/generation` | 发布版本的 Markdown、资源、块、切块策略记录和衍生产物。可传 `generation` 查看历史版本，或传 `include_details=false` 获取包含图片 OCR 文字的预览 |
+| `GET /{document_id}/generation` | 发布版本的 Markdown、资源、块、切块策略记录和衍生产物。可传 `generation` 查看历史版本 |
+| `GET /{document_id}/preview` | 工作台预览所需的版本标题元数据、Markdown、资源链接和按原文位置排列的图片 OCR。可传 `generation` 预览历史版本 |
 | `GET /{document_id}/originals/{revision}` | 下载对应版本的原件 |
 | `GET /{document_id}/assets/{asset_key}?generation=…` | 读取指定发布版本的图片资源 |
 
@@ -60,7 +61,7 @@ curl -fsS -G "$base/search" --data-urlencode 'query=退款'
 
 `GET /api/documents` 返回文档服务开关、已注册的格式与解析器、可按默认配置上传的格式，以及单个原件的字节上限。
 
-工作台的后台 worker 停止后，提交、上传和重解析返回 `503` 与 `worker_unavailable`。已发布内容仍可读取。异常堆栈可在服务日志中查看。
+工作台的后台 worker 意外退出后自动重启，连续快速退出超过 3 次（间隔 5 秒）则放弃；放弃后提交、上传和重解析返回 `503` 与 `worker_unavailable`，重启工作台可恢复。已发布内容仍可读取。异常堆栈可在服务日志中查看。
 
 ## 模型与适配器
 

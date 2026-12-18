@@ -2,12 +2,14 @@
 
 import json
 from collections.abc import Callable, Iterable, Mapping
+from functools import partial
 from hashlib import sha256
 from itertools import batched
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from sqlalchemy import Double, and_, cast, extract, func, select
+from sqlalchemy import Integer, and_, case, cast, func, literal, select, union_all
+from sqlalchemy.dialects.postgresql import JSONB
 
 from .config import effective_config
 from .fetch import Download, RemoteFetcher
@@ -25,12 +27,29 @@ from .schema import (
     task_outputs,
     tasks,
 )
-from .store import Store, dump, scope_key
-from .types import Adapters, Asset, Index, Parser, PipelineError, Scope, Source
+from .store import Store
+from .types import (
+    Adapters,
+    Asset,
+    AttachmentText,
+    Index,
+    Parser,
+    PipelineError,
+    Scope,
+    Source,
+    dump,
+    scope_key,
+)
 from .worker import Worker
+from .workflow import DocumentWorkflow
 
-_IN_FLIGHT = ("pending", "processing", "finalizing")
 _DEFAULT_INDEX = object()
+# PostgreSQL 的 btrim 默认只裁空格。这里使用 Python str.strip() 的空白字符集。
+_TEXT_WHITESPACE = (
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
 
 
 def _read_chunk(row) -> dict:
@@ -43,6 +62,61 @@ def _read_chunk(row) -> dict:
     chunk.pop("task_key", None)
     chunk.pop("lease_epoch", None)
     return chunk
+
+
+def _resolve_parser(
+    fmt: str,
+    config: dict,
+    parsers: Mapping[tuple[str, str], Parser],
+    defaults: Mapping[str, Parser],
+) -> Parser:
+    for rule in config["parser_rules"]:
+        if canonical_format(rule["format"]) != fmt:
+            continue
+        default = defaults.get(fmt)
+        if rule.get("version") is None and default and default.name == rule["parser"]:
+            return default
+        parser = (
+            parsers.get((rule["parser"], rule["version"]))
+            if rule.get("version")
+            else next(
+                (
+                    p
+                    for (name, _), p in parsers.items()
+                    if name == rule["parser"]
+                    and fmt in map(canonical_format, p.formats)
+                ),
+                None,
+            )
+        )
+        if parser is None or fmt not in map(canonical_format, parser.formats):
+            raise PipelineError(
+                "invalid_config",
+                "Configured parser is unavailable",
+                stage="parsing",
+            )
+        return parser
+    if fmt not in defaults:
+        raise PipelineError(
+            "unsupported_format",
+            f"Unsupported document format: {fmt}",
+            stage="parsing",
+        )
+    return defaults[fmt]
+
+
+def _parser_selection(
+    fmt: str,
+    config: dict,
+    *,
+    parsers: Mapping[tuple[str, str], Parser],
+    defaults: Mapping[str, Parser],
+) -> dict:
+    try:
+        parser = _resolve_parser(fmt, config, parsers, defaults)
+    except PipelineError as error:
+        return {"error": error.as_dict()}
+    return {"name": parser.name, "version": parser.version}
 
 
 class DocumentPipeline:
@@ -82,64 +156,23 @@ class DocumentPipeline:
         self.max_source_bytes = max_source_bytes
         self.fetch = fetch or RemoteFetcher(allowed_hosts or set(), max_source_bytes)
         self.knowledge_config = knowledge_config or {}
-        self.clock = clock
-        self.worker = Worker(self)
-
-    def _now(self, conn) -> float:
-        if self.clock is not None:
-            return self.clock()
-        return conn.scalar(
-            select(cast(extract("epoch", func.clock_timestamp()), Double))
+        self._parser_selection = partial(
+            _parser_selection, parsers=self.parsers, defaults=self.default_parsers
+        )
+        self.workflow = DocumentWorkflow(self.store, clock=clock)
+        self.worker = Worker(
+            workflow=self.workflow,
+            store=self.store,
+            index=self.index,
+            adapters=self.adapters,
+            parsers=self.parsers,
+            select_parser=self._parser_selection,
+            fetch=self.fetch,
+            max_source_bytes=self.max_source_bytes,
         )
 
     def close(self) -> None:
         self.store.close()
-
-    def _resolve_parser(self, fmt: str, config: dict) -> Parser:
-        for rule in config["parser_rules"]:
-            if canonical_format(rule["format"]) != fmt:
-                continue
-            default = self.default_parsers.get(fmt)
-            if (
-                rule.get("version") is None
-                and default
-                and default.name == rule["parser"]
-            ):
-                return default
-            parser = (
-                self.parsers.get((rule["parser"], rule["version"]))
-                if rule.get("version")
-                else next(
-                    (
-                        p
-                        for (name, _), p in self.parsers.items()
-                        if name == rule["parser"]
-                        and fmt in map(canonical_format, p.formats)
-                    ),
-                    None,
-                )
-            )
-            if parser is None or fmt not in map(canonical_format, parser.formats):
-                raise PipelineError(
-                    "invalid_config",
-                    "Configured parser is unavailable",
-                    stage="parsing",
-                )
-            return parser
-        if fmt not in self.default_parsers:
-            raise PipelineError(
-                "unsupported_format",
-                f"Unsupported document format: {fmt}",
-                stage="parsing",
-            )
-        return self.default_parsers[fmt]
-
-    def _parser_selection(self, fmt: str, config: dict) -> dict:
-        try:
-            parser = self._resolve_parser(fmt, config)
-        except PipelineError as error:
-            return {"error": error.as_dict()}
-        return {"name": parser.name, "version": parser.version}
 
     def _source_input(
         self, source: Source
@@ -250,60 +283,6 @@ class DocumentPipeline:
     @staticmethod
     def _submission(row) -> dict:
         return {name: row[name] for name in ("document_id", "attempt_id", "status")}
-
-    def _new_attempt(
-        self, conn, document_id, previous, revision, config, resolved, remote=None
-    ) -> dict:
-        """在同一事务内替换当前轮次并排入主任务，发布由 worker 完成。"""
-        now = self._now(conn)
-        attempt_id = uuid4().hex
-        if previous:
-            changed = conn.execute(
-                attempts.update()
-                .where(attempts.c.id == previous, attempts.c.status.in_(_IN_FLIGHT))
-                .values(status="superseded", updated_at=now)
-            ).rowcount
-            if changed:
-                self._stop_tasks(conn, previous)
-        conn.execute(
-            attempts.insert().values(
-                id=attempt_id,
-                document_id=document_id,
-                source_revision=revision,
-                remote_source=dump(remote) if remote else None,
-                effective_config=dump(config),
-                resolved_parser=dump(resolved) if resolved is not None else None,
-                status="pending",
-                stage="submission",
-                updated_at=now,
-            )
-        )
-        conn.execute(
-            documents.update()
-            .where(documents.c.id == document_id)
-            .values(current_attempt=attempt_id, latest_source_revision=revision)
-        )
-        conn.execute(
-            tasks.insert().values(
-                attempt_id=attempt_id, key="main", stage="main", next_run_at=now
-            )
-        )
-        return {
-            "document_id": document_id,
-            "attempt_id": attempt_id,
-            "status": "pending",
-        }
-
-    @staticmethod
-    def _stop_tasks(conn, attempt_id):
-        conn.execute(
-            tasks.update()
-            .where(
-                tasks.c.attempt_id == attempt_id,
-                tasks.c.state.in_(("queued", "running")),
-            )
-            .values(state="skipped", lease_until=None)
-        )
 
     def submit(
         self,
@@ -417,7 +396,7 @@ class DocumentPipeline:
                         .where(documents.c.id == document_id)
                         .values(title=title)
                     )
-                    result = self._new_attempt(
+                    result = self.workflow.new_attempt(
                         conn,
                         document_id,
                         existing["current_attempt"],
@@ -462,7 +441,7 @@ class DocumentPipeline:
                     if revision is None
                     else None
                 )
-                result = self._new_attempt(
+                result = self.workflow.new_attempt(
                     conn,
                     document_id,
                     existing["current_attempt"] if existing else None,
@@ -515,7 +494,7 @@ class DocumentPipeline:
                     sources.c.revision == previous["source_revision"],
                 )
             )
-            result = self._new_attempt(
+            result = self.workflow.new_attempt(
                 conn,
                 document_id,
                 previous["id"],
@@ -537,26 +516,7 @@ class DocumentPipeline:
     def cancel(self, scope: Scope, document_id: str, attempt_id: str) -> dict:
         with self.store.transaction() as conn:
             document = self._document(conn, scope, document_id, lock=True)
-            status = conn.scalar(
-                select(attempts.c.status).where(
-                    attempts.c.id == attempt_id, attempts.c.document_id == document_id
-                )
-            )
-            if status is None:
-                raise PipelineError("not_found", "Attempt not found")
-            if document["current_attempt"] == attempt_id and status in _IN_FLIGHT:
-                conn.execute(
-                    attempts.update()
-                    .where(attempts.c.id == attempt_id)
-                    .values(status="cancelled", updated_at=self._now(conn))
-                )
-                self._stop_tasks(conn, attempt_id)
-                status = "cancelled"
-            return {
-                "document_id": document_id,
-                "attempt_id": attempt_id,
-                "status": status,
-            }
+            return self.workflow.cancel_attempt(conn, document, attempt_id)
 
     def set_enabled(self, scope: Scope, document_id: str, enabled: bool) -> None:
         with self.store.transaction() as conn:
@@ -773,84 +733,171 @@ class DocumentPipeline:
         scope: Scope,
         document_id: str,
         generation: str | None = None,
-        *,
-        include_details: bool = True,
     ) -> dict:
+        """读取发布版本的正文、资源、块和任务产物。"""
         with self.store.transaction(write=False) as conn:
-            document = self._document(conn, scope, document_id)
-            generation = generation or document["active_generation"]
-            row = (
-                conn.execute(
-                    select(generations).where(
-                        generations.c.id == generation,
-                        generations.c.document_id == document_id,
-                        generations.c.published_at.is_not(None),
+            result = self._read_version_content(conn, scope, document_id, generation)
+            generation = result["generation"]
+            result["chunks"] = [
+                _read_chunk(chunk)
+                for chunk in conn.execute(
+                    select(chunks)
+                    .where(
+                        chunks.c.generation == generation,
+                        chunks.c.committed_at.is_not(None),
                     )
-                )
-                .mappings()
-                .one_or_none()
-            )
-            if row is None:
-                raise PipelineError("not_found", "Published generation not found")
-            saved_assets = [
-                {
-                    "key": asset["key"],
-                    "kind": asset["kind"],
-                    "media_type": asset["media_type"],
-                    "locations": json.loads(asset["location"]),
-                }
-                for asset in conn.execute(
-                    select(
-                        assets.c.key,
-                        assets.c.kind,
-                        assets.c.media_type,
-                        assets.c.location,
-                    )
-                    .where(assets.c.generation == generation)
-                    .order_by(assets.c.seq)
+                    .order_by(chunks.c.kind, chunks.c.seq)
                 ).mappings()
             ]
-            result = {
-                "generation": generation,
-                "source_revision": row["source_revision"],
-                "markdown": row["markdown"],
-                "metadata": json.loads(row["metadata"]),
-                "assets": saved_assets,
+            result["outputs"] = {
+                output["task_key"]: json.loads(output["value"])
+                for output in conn.execute(
+                    select(task_outputs).where(task_outputs.c.generation == generation)
+                ).mappings()
             }
-            if include_details:
-                result["chunks"] = [
-                    _read_chunk(chunk)
-                    for chunk in conn.execute(
-                        select(chunks)
-                        .where(
-                            chunks.c.generation == generation,
-                            chunks.c.committed_at.is_not(None),
-                        )
-                        .order_by(chunks.c.kind, chunks.c.seq)
-                    ).mappings()
-                ]
-                result["outputs"] = {
-                    output["task_key"]: json.loads(output["value"])
-                    for output in conn.execute(
-                        select(task_outputs).where(
-                            task_outputs.c.generation == generation
-                        )
-                    ).mappings()
-                }
-            else:
-                result["image_ocr"] = list(
-                    conn.scalars(
-                        select(chunks.c.body)
-                        .select_from(chunks_with_assets)
-                        .where(
-                            chunks.c.generation == generation,
-                            chunks.c.kind == "image_ocr",
-                            chunks.c.committed_at.is_not(None),
-                        )
-                        .order_by(*reading_order())
+            return result
+
+    def read_preview(
+        self, scope: Scope, document_id: str, generation: str | None = None
+    ) -> dict:
+        """读取工作台所需的 Markdown、资源和按原文排列的图片 OCR。"""
+        with self.store.transaction(write=False) as conn:
+            result = self._read_version_content(conn, scope, document_id, generation)
+            result["image_ocr"] = list(
+                conn.scalars(
+                    self._image_ocr(result["generation"], chunks.c.body).order_by(
+                        *reading_order()
                     )
                 )
+            )
             return result
+
+    def read_attachment_text(
+        self, scope: Scope, document_id: str, generation: str, *, max_chars: int
+    ) -> AttachmentText:
+        """在数据库中按字符截取固定版本的附件正文。"""
+        if type(max_chars) is not int or max_chars < 0:
+            raise ValueError("max_chars must be a non-negative integer")
+        with self.store.transaction(write=False) as conn:
+            row = self._published_version(
+                conn,
+                scope,
+                document_id,
+                generation,
+                cast(generations.c.metadata, JSONB)["title"].astext.label("title"),
+            )
+            generation = row["id"]
+            segments = union_all(
+                select(
+                    literal(0).label("position"),
+                    func.btrim(generations.c.markdown, _TEXT_WHITESPACE).label("body"),
+                ).where(generations.c.id == generation),
+                self._image_ocr(
+                    generation,
+                    func.row_number().over(order_by=reading_order()),
+                    func.btrim(chunks.c.body, _TEXT_WHITESPACE),
+                ),
+            ).subquery()
+            # 前面的每段都计入分隔符，再扣掉第一段之前不存在的两个换行符。
+            offset = func.coalesce(
+                func.sum(func.char_length(segments.c.body) + 2).over(
+                    order_by=segments.c.position,
+                    rows=(None, -1),
+                )
+                - 2,
+                0,
+            )
+            ordered = (
+                select(segments.c.position, segments.c.body, offset.label("start"))
+                .where(segments.c.body != "")
+                .subquery()
+            )
+            body = case(
+                (ordered.c.start == 0, ordered.c.body),
+                else_=literal("\n\n").concat(ordered.c.body),
+            )
+            budget = max_chars + 1
+            length = cast(func.least(budget - ordered.c.start, 2**31 - 1), Integer)
+            parts = conn.scalars(
+                select(func.left(body, length))
+                .where(ordered.c.start < budget)
+                .order_by(ordered.c.position)
+            )
+            excerpt = "".join(parts)
+            return AttachmentText(
+                row["title"] or "未命名文档",
+                excerpt[:max_chars],
+                len(excerpt) > max_chars,
+            )
+
+    @staticmethod
+    def _published_version(conn, scope: Scope, document_id: str, generation, *fields):
+        version = documents.c.active_generation if generation is None else generation
+        row = (
+            conn.execute(
+                select(generations.c.id, *fields)
+                .join(documents, documents.c.id == generations.c.document_id)
+                .where(
+                    documents.c.id == document_id,
+                    documents.c.scope == scope_key(scope),
+                    generations.c.id == version,
+                    generations.c.published_at.is_not(None),
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            raise PipelineError("not_found", "Published generation not found")
+        return row
+
+    @staticmethod
+    def _image_ocr(generation: str, *fields):
+        return (
+            select(*fields)
+            .select_from(chunks_with_assets)
+            .where(
+                chunks.c.generation == generation,
+                chunks.c.kind == "image_ocr",
+                chunks.c.committed_at.is_not(None),
+            )
+        )
+
+    def _read_version_content(self, conn, scope, document_id, generation):
+        row = self._published_version(
+            conn,
+            scope,
+            document_id,
+            generation,
+            generations.c.source_revision,
+            generations.c.markdown,
+            generations.c.metadata,
+        )
+        saved_assets = [
+            {
+                "key": asset["key"],
+                "kind": asset["kind"],
+                "media_type": asset["media_type"],
+                "locations": json.loads(asset["location"]),
+            }
+            for asset in conn.execute(
+                select(
+                    assets.c.key,
+                    assets.c.kind,
+                    assets.c.media_type,
+                    assets.c.location,
+                )
+                .where(assets.c.generation == row["id"])
+                .order_by(assets.c.seq)
+            ).mappings()
+        ]
+        return {
+            "generation": row["id"],
+            "source_revision": row["source_revision"],
+            "markdown": row["markdown"],
+            "metadata": json.loads(row["metadata"]),
+            "assets": saved_assets,
+        }
 
     def run_once(self, stage: str | None = None) -> bool:
         """处理一个到期任务，支持独立部署某个阶段的 worker。"""

@@ -98,6 +98,9 @@ def detect_format(download: Download, url: str) -> str:
     return canonical_format(download.media_type)
 
 
+_CJK_IDEOGRAPH = re.compile(r"[\u3400-\u9fff]")
+
+
 def decode(data: bytes, *, html: bool = False) -> str:
     if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         return data.decode("utf-32")
@@ -115,6 +118,14 @@ def decode(data: bytes, *, html: bool = False) -> str:
                     return data.decode(charset[1].decode("ascii"))
                 except (UnicodeError, LookupError):
                     pass
+        # 中文 GBK/GB18030 字节在 cp1252 下只会被静默替换成乱码入库;
+        # 先按 gb18030 严格解码,且要求结果确有汉字,再把 cp1252 兜底。
+        try:
+            text = data.decode("gb18030")
+        except UnicodeDecodeError:
+            text = None
+        if text is not None and _CJK_IDEOGRAPH.search(text):
+            return text
         return data.decode("cp1252", errors="replace")
 
 
@@ -179,11 +190,23 @@ def _read_text(snapshot: Snapshot) -> Parsed:
     text = decode(snapshot.data)
     if snapshot.format == "csv":
         builder = MarkdownBuilder()
-        rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
+        # 字段长度上限按原件大小放宽，避免长字段被默认 128KB 限制误判为损坏。
+        csv.field_size_limit(max(csv.field_size_limit(), len(snapshot.data)))
+        try:
+            rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
+        except csv.Error as error:
+            raise PipelineError(
+                "source_invalid", f"CSV document could not be parsed: {error}"
+            ) from error
         _table_rows(rows, builder, lambda row: {"type": "csv", "row": row})
         return builder.parsed()
     if snapshot.format == "json":
-        text = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+        try:
+            text = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+        except ValueError as error:
+            raise PipelineError(
+                "source_invalid", f"JSON document could not be parsed: {error}"
+            ) from error
         return Parsed(
             text, source_blocks=(SourceBlock((0, len(text)), {"type": "json"}),)
         )
@@ -341,7 +364,7 @@ def _serialize(node: _Element | str) -> str:
     return opening + "".join(map(_serialize, node.children)) + f"</{node.tag}>"
 
 
-def _add_retained_table(
+def add_retained_table(
     raw: str, builder: MarkdownBuilder, locator: Callable[[int], dict]
 ) -> None:
     start = 0
@@ -408,7 +431,7 @@ def _html(snapshot: Snapshot) -> Parsed:
                 return {"type": "html", "table": table_number, "row": row}
 
             if merged:
-                _add_retained_table(_retained_table(_serialize(node)), builder, locator)
+                add_retained_table(_retained_table(_serialize(node)), builder, locator)
             else:
                 _table_rows(rows, builder, locator, header=header)
             builder.add("\n\n")
@@ -580,7 +603,7 @@ def _write_pdf_table(
     if table.html is not None:
         if table.has_region:
             locator["region"] = _pdf_region(page, table.bounds)
-        _add_retained_table(
+        add_retained_table(
             _retained_table(table.html),
             builder,
             lambda row: {**locator, "row": row},
@@ -766,7 +789,7 @@ def _pdf_ocr_entries(page, blocks: list[PdfOcrBlock], raster, locator: dict):
     return entries, assets, warnings
 
 
-def _pdf(
+def parse_pdf(
     snapshot: Snapshot,
     *,
     layout: bool = True,
@@ -786,7 +809,13 @@ def _pdf(
     previous_table = None
     words: Counter[str] = Counter()
     counted_words = False
-    with pymupdf.open(stream=snapshot.data, filetype="pdf") as document:
+    try:
+        document = pymupdf.open(stream=snapshot.data, filetype="pdf")
+    except pymupdf.FileDataError as error:
+        raise PipelineError(
+            "source_invalid", "PDF document could not be opened"
+        ) from error
+    with document:
         for i, page in enumerate(document, 1):
             if i > 1 and previous_table is None:
                 builder.add("\n\n")
@@ -930,12 +959,39 @@ def _pdf(
     return replace(builder.parsed(assets), warnings=tuple(warnings))
 
 
+_DOCX_HEADING_NAME = re.compile(r"(?:heading|标题)\s*([1-6])", re.IGNORECASE)
+_DOCX_HEADING_ID = re.compile(r"(?:heading)?\s*([1-6])", re.IGNORECASE)
+
+
+def _docx_heading_level(style) -> int:
+    """从样式名或样式 ID 识别标题层级,兼容英文与中文(含 WPS)模板命名。
+
+    中文 Word 会以本地化样式名("标题 1")保存,部分模板小写 "heading 1";
+    WPS 生成的内置标题样式 ID 为纯数字,由 builtin 标记排除同名自定义样式。
+    """
+    if style is None:
+        return 0
+    if match := _DOCX_HEADING_NAME.fullmatch(style.name or ""):
+        return int(match[1])
+    style_id = style.style_id or ""
+    if match := _DOCX_HEADING_NAME.fullmatch(style_id):
+        return int(match[1])
+    if style.builtin and (match := _DOCX_HEADING_ID.fullmatch(style_id)):
+        return int(match[1])
+    return 0
+
+
 def _office(snapshot: Snapshot) -> Parsed:
-    with zipfile.ZipFile(io.BytesIO(snapshot.data)) as archive:
-        if sum(info.file_size for info in archive.infolist()) > 128 * 1024 * 1024:
-            raise PipelineError(
-                "source_too_large", "Expanded Office document exceeds 128 MiB"
-            )
+    try:
+        with zipfile.ZipFile(io.BytesIO(snapshot.data)) as archive:
+            if sum(info.file_size for info in archive.infolist()) > 128 * 1024 * 1024:
+                raise PipelineError(
+                    "source_too_large", "Expanded Office document exceeds 128 MiB"
+                )
+    except zipfile.BadZipFile as error:
+        raise PipelineError(
+            "source_invalid", "Office document is not a valid archive"
+        ) from error
     builder = MarkdownBuilder()
     stream = io.BytesIO(snapshot.data)
     try:
@@ -958,9 +1014,8 @@ def _office(snapshot: Snapshot) -> Parsed:
                     )
                     builder.add("\n")
                 else:
-                    style = element.style.name if element.style else ""
-                    heading = re.fullmatch(r"Heading ([1-6])", style)
-                    prefix = "#" * int(heading[1]) + " " if heading else ""
+                    level = _docx_heading_level(element.style)
+                    prefix = f"{'#' * level} " if level else ""
                     locator = {"type": "docx", "paragraph": i}
                     builder.add(prefix + element.text + "\n\n", locator)
                     for blip in element._element.xpath(".//a:blip"):
@@ -1049,6 +1104,12 @@ def _office(snapshot: Snapshot) -> Parsed:
             "adapter_unavailable",
             "Install the documents extra to parse Office documents",
         ) from error
+    except (ValueError, KeyError) as error:
+        # 归档有效但结构损坏（docx/xlsx/pptx 加载失败）归为来源数据问题。
+        raise PipelineError(
+            "source_invalid",
+            f"Office document could not be parsed ({type(error).__name__}: {error})",
+        ) from error
     return builder.parsed()
 
 
@@ -1057,9 +1118,13 @@ def builtin_parsers() -> tuple[Parser, ...]:
         Parser("text", "1", frozenset({"txt", "md", "csv", "json"}), _read_text),
         Parser("html", "1", frozenset({"html"}), _html),
         Parser("image", "1", _IMAGES, _image),
-        Parser("pdf", "2", frozenset({"pdf"}), _pdf),
+        Parser("pdf", "2", frozenset({"pdf"}), parse_pdf),
         Parser(
-            "pdf", "1", frozenset({"pdf"}), partial(_pdf, layout=False), default=False
+            "pdf",
+            "1",
+            frozenset({"pdf"}),
+            partial(parse_pdf, layout=False),
+            default=False,
         ),
         Parser("office", "1", _OFFICE, _office),
     )
@@ -1211,7 +1276,7 @@ def _table_edits(markdown: str) -> Iterable[Edit]:
         rows, merged, header = _rows(table)
         builder = MarkdownBuilder()
         if merged:
-            _add_retained_table(_retained_table(raw), builder, lambda row: {"row": row})
+            add_retained_table(_retained_table(raw), builder, lambda row: {"row": row})
         elif rows:
             _table_rows(rows, builder, lambda row: {"row": row}, header=header)
         else:
@@ -1238,8 +1303,13 @@ def normalize(
     snapshot: Snapshot,
     fetch: Callable[[str], Download],
     max_bytes: int,
+    generated_max_bytes: int | None = None,
 ) -> Parsed:
-    """统一换行、表格与图片引用，并保留定位以供切块生成证据。"""
+    """统一换行、表格与图片引用，并保留定位以供切块生成证据。
+
+    generated_max_bytes 单独约束解析器渲染出的扫描页等生成型资产,
+    缺省时与原件限额一致。
+    """
     parsed = replace(parsed, markdown=normalize_document_text(parsed.markdown))
     for block in parsed.source_blocks:
         if not 0 <= block.span[0] < block.span[1] <= len(parsed.markdown):
@@ -1256,11 +1326,13 @@ def normalize(
     parsed = apply_edits(parsed, _table_edits(parsed.markdown))
     refs = {}
     assets: dict[str, Asset] = {}
+    generated_limit = max_bytes if generated_max_bytes is None else generated_max_bytes
 
     def add_asset(asset: Asset) -> None:
         if not re.fullmatch(r"[A-Za-z0-9._~-]+", asset.key):
             raise PipelineError("invalid_asset", "Asset key must be URL-safe")
-        if len(asset.data) > max_bytes:
+        limit = generated_limit if asset.kind == "scanned_page" else max_bytes
+        if len(asset.data) > limit:
             raise PipelineError(
                 "source_too_large", "Image asset exceeds the byte limit"
             )

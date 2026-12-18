@@ -18,8 +18,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY, REGCONFIG, insert
 
 from .schema import chunks, documents, generations, index_items, lexical_items
-from .store import Store, scope_key
-from .types import IndexItem, Scope
+from .store import Store
+from .types import IndexItem, Scope, scope_key
 
 _CJK = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af\u3040-\u30ff\uac00-\ud7af]")
 _TERMS = re.compile(
@@ -63,6 +63,11 @@ def visible_index_entries(conn: Connection, scope: Scope, ids: Sequence[str]) ->
     return {entry_id: (chunk_id, parent_id) for entry_id, chunk_id, parent_id in rows}
 
 
+def delete_index_generations(conn: Connection, generations: Sequence[str]) -> None:
+    """删除本地索引映射，全文词项由外键级联清理。"""
+    conn.execute(index_items.delete().where(index_items.c.generation.in_(generations)))
+
+
 def _terms(text: str) -> Iterator[str]:
     for match in _TERMS.finditer(text.casefold()):
         term = match[0]
@@ -79,6 +84,9 @@ class PostgresIndex:
 
     # 同时约束词项和极长的单词，限制发往全文索引的文本大小。
     max_tokens = 7500
+    # 与文档库同库:退役版本在同一事务内清理。子类若把数据镜像到数据库
+    # 之外的副本,必须显式声明 external_state = True 才走外部清理路径。
+    external_state = False
 
     def __init__(self, store: Store) -> None:
         self.store = store

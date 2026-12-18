@@ -112,6 +112,15 @@ generations = Table(
     ),
 )
 
+retired_index_generations = Table(
+    "retired_index_generations",
+    metadata,
+    Column("generation", Text, ForeignKey("generations.id"), primary_key=True),
+    Column("next_cleanup_at", Double, nullable=False),
+    # 登记时刻:外部索引在此之后的保留期内重复删除迟到写入,到期即移除记录。
+    Column("retired_at", Double, nullable=False),
+)
+
 chunks = Table(
     "chunks",
     metadata,
@@ -120,6 +129,9 @@ chunks = Table(
     Column("kind", Text, nullable=False),
     Column("seq", Integer, nullable=False),
     Column("body", Text, nullable=False),
+    # 写入时预计算:去除链接与码段后是否还有正文,供增值规划按列过滤,
+    # 避免在发布/结算事务的文档锁窗口内逐块跑正则。
+    Column("has_text", Boolean, nullable=False, server_default=false()),
     Column("span_start", Integer),
     Column("span_end", Integer),
     Column("heading_path", Text, nullable=False),
@@ -207,6 +219,11 @@ Index("documents_attempt", documents.c.current_attempt)
 Index("tasks_due", tasks.c.state, tasks.c.next_run_at)
 Index("tasks_expiring", tasks.c.state, tasks.c.lease_until)
 Index("generations_attempt", generations.c.attempt_id)
+Index(
+    "retired_index_generations_due",
+    retired_index_generations.c.next_cleanup_at,
+    retired_index_generations.c.generation,
+)
 Index("chunks_generation", chunks.c.generation, chunks.c.committed_at, chunks.c.seq)
 Index(
     "index_items_generation",
