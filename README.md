@@ -135,7 +135,7 @@ docker compose --project-directory deploy/observability logs --since=30m otel-co
 全局 YAML 注册模型、子 Agent 和 MCP 服务，并分别配置 Prompt 与 Skill 的 Nacos 地址和开关。单 Agent YAML 声明系统提示词、摘要策略、工具、Skill 和可委派的子 Agent。单 Agent 和摘要模型都支持引用全局模型别名，也支持内联填写模型配置。
 
 - [全局配置示例](examples/config/global.yaml)中的 `subagents.<name>.config` 相对于全局 YAML。子 Agent 使用与主 Agent 相同的配置格式，可继续引用其他子 Agent。加载时会检查循环引用。
-- [单 Agent 配置示例](examples/config/writer.yaml)中的 `skills.paths` 相对于该 Agent 的 YAML。`tools` 可填写内置工具名或宿主传给 `open_agent` 的注册表键，同名时优先使用宿主注册的工具。`mcp_tools` 从 `tools` 中标记 MCP 工具别名，供限额、审批和错误归因共用。省略或设为 `null` 时沿用旧配置 `tool_errors.mcp_tools`，显式列表优先，包括空列表。
+- `skills.paths` 相对于当前 Agent 的 YAML。`tools` 可填写内置工具名或宿主传给 `open_agent` 的注册表键，同名时优先使用宿主注册的工具。顶层字段 `mcp_tools` 从当前角色的 `tools` 中标记宿主 MCP 工具别名，供限额、审批、错误归因和遥测共用。原生 MCP 工具在 `mcp` 中声明。 [单 Agent 配置示例](examples/config/writer.yaml)
 - `summary.trigger` 和 `summary.keep` 支持 `messages` 和 `tokens`。省略 `keep` 时保留 6 条消息，省略摘要模型时沿用当前 Agent 的模型。
 - 在当前 Agent 的 YAML 中用 `summary.prompt` 自定义会话摘要提示词。触发摘要时，`{messages}` 会替换成待压缩的历史消息。省略 `prompt` 时使用 LangChain 默认提示词。子 Agent 可在自己的 YAML 中单独配置。 [多行写法示例](examples/config/writer.yaml)
 - 在 Agent YAML 中设置 `task_notes: true`，让 Agent 在会话内记录进度、决策、发现和下一步。 [结构化任务笔记](#结构化任务笔记)
@@ -251,7 +251,7 @@ tool_output:
 
 ### 按工具组裁剪历史结果
 
-在 Agent YAML 中配置 `tool_history`。下例假设 Agent 注册了这些工具。工具名使用模型看到的名称，MCP 工具使用注册别名。
+在 Agent YAML 中配置 `tool_history`。下例假设 Agent 注册了这些工具。填写当前角色中模型看到的工具名，原生 MCP 工具使用配置的模型可见别名。启动时会在配置路径中标出未注册的名称。
 
 ```yaml
 tool_history:
@@ -288,14 +288,14 @@ call_limits:
 在传给 `open_agent` 的顶层 Agent YAML 中设置限额。每个值可单独配置，省略或设为 `null` 表示不限，`0` 禁止该类调用。每次顶层执行都有独立的预算，同一 `thread_id` 的下一轮或从检查点发起的恢复执行也会重新计数。子 Agent 作为委派运行时使用顶层配置。被引用的子 Agent YAML 含有 `call_limits` 时，装配日志会标出文件和字段。
 
 - `total_calls` 限制工具与 LLM 的合计次数。一次 MCP 工具执行在总数中记一次，同时占用 `tool_calls` 和 `mcp_calls`。
-- `tool_calls` 覆盖 Agent 调度的已注册工具，包括 MCP、Skill 工具和 `delegate`。委派后子 Agent 调度的工具继续消耗同一份预算。`mcp_calls` 使用工具所属 Agent 的 `mcp_tools` 中声明的注册别名识别 MCP 工具。
+- `tool_calls` 覆盖 Agent 调度的已注册工具，包括 MCP、Skill 工具和 `delegate`。委派后子 Agent 调度的工具继续消耗同一份预算。`mcp_calls` 按工具所属角色的 `mcp` 和 `mcp_tools` 注册信息计数。
 - `llm_calls` 覆盖 LangChain 模型调用，包括主 Agent、子 Agent、摘要和继承当前 LangChain 回调的工具内模型调用。一次流式响应或本地模型缓存命中各记一次。供应商 SDK 内部的 HTTP 重试、工具直连 SDK、MCP 服务端内部调用需要在各自的客户端或网关层计数。
 
 预算在调用前扣减，已放行的尝试即使失败也占用名额。未注册的工具和被限额拦截的调用不占用名额。工具被拦截时返回带有原 `tool_call_id` 和 `response_metadata.call_limit` 的错误结果。模型被拦截时，本轮以 `harness.limits.CallLimitExceededError` 结束，调用方可读取异常的 `dimension` 和 `limit`。
 
 ### 工具错误归因
 
-在 Agent YAML 中添加 `tool_errors: {}` 即启用。中间件用 `mcp_tools` 识别 MCP 来源，Harness 会自动识别它生成的子 Agent 委派工具。直接用 Python 构建 Agent 时，可注册 `harness.middleware.ToolErrorMiddleware`，其 `mcp_tools` 参数接收 LangChain 工具的实际名称。
+在 Agent YAML 中添加 `tool_errors: {}` 即启用。中间件使用工具注册时写入的来源元数据，委派工具在创建时标记为 `subagent`。直接用 Python 构建 Agent 时，可注册 `harness.middleware.ToolErrorMiddleware`，其 `mcp_tools` 参数接收 LangChain 工具的实际名称。
 
 失败结果保留原工具调用 ID，在正文给出原因和处理提示，在 `response_metadata["tool_error"]` 记录工具、来源、原因和可用的异常类型或子 Agent 名称。原因涵盖未注册工具、参数错误、超时、连接错误、执行异常，以及工具已报告但缺少结构化原因的失败。提示正文只包含归因和处理建议。同步与异步调用都支持，重试由调用方决定。
 
@@ -309,7 +309,7 @@ tool_approval:
   mcp: true
 ```
 
-`tool_approval.tools` 填写当前 Agent 的工具注册别名。`mcp: true` 要求 `mcp_tools` 中列出的所有 MCP 工具逐次审批。也可以在 `tool_approval.tools` 中直接列出需要审批的 MCP 工具别名。审批作用于顶层 Agent 调度的工具调用。
+`tool_approval.tools` 填写当前 Agent 的工具注册别名。`mcp: true` 要求 `mcp_tools` 和 `mcp` 中声明的 MCP 工具逐次审批。也可以在 `tool_approval.tools` 中直接列出需要审批的 MCP 工具别名。审批作用于顶层 Agent 调度的工具调用，批准后才扣减调用预算。
 
 向 `open_agent` 传入 checkpointer，并用固定的 `thread_id` 启动和恢复会话。应用从 `result["__interrupt__"]` 读取 `value["type"] == "tool_approval"` 的中断，把 `name` 和 `args` 展示给审批人。收到决定后，用中断 ID 恢复执行。
 

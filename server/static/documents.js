@@ -145,8 +145,8 @@ async function refreshDetail(detail = selected) {
     const generationId = detail.generation || status?.active_generation;
     const previewKey = generationId + '/' + status?.stage;
     if (generationId && detail.previewKey !== previewKey) {
-      const query = new URLSearchParams({ generation: generationId, include_details: false });
-      const generation = await api(detail.path + '/generation?' + query, { signal: request.signal });
+      const query = new URLSearchParams({ generation: generationId });
+      const generation = await api(detail.path + '/preview?' + query, { signal: request.signal });
       if (request.signal.aborted) return;
       byId('document-title').textContent = generation.metadata.title || status?.title || '未命名文档';
       renderPreview(detail.path, generation);
