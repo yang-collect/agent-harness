@@ -11,6 +11,8 @@ from fastapi import FastAPI, HTTPException, Request
 from paddleocr import PaddleOCR, PPStructureV3
 from PIL import Image, ImageOps, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
+from starlette.responses import Response
 
 app = FastAPI()
 logger = logging.getLogger(__name__)
@@ -134,6 +136,12 @@ def recognize(data: bytes) -> dict:
 @app.get("/health")
 def health() -> dict:
     return {"engine": "paddleocr", "loaded": _engine is not None}
+
+
+@app.exception_handler(ClientDisconnect)
+async def client_disconnect(_request: Request, _error: ClientDisconnect) -> Response:
+    # 客户端已断开，响应无法送达；按约定码收尾，避免 500 噪音。
+    return Response(status_code=499)
 
 
 async def read_body(request: Request) -> bytes:
