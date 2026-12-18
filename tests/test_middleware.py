@@ -14,8 +14,11 @@ from harness.middleware import (
     MemoryContext,
     MemoryMiddleware,
     SummarizationMiddleware,
+    TaskNotesMiddleware,
     TodoListMiddleware,
     TokenEstimationMiddleware,
+    ToolHistoryMiddleware,
+    ToolHistoryPolicy,
 )
 from harness.skills import SkillRegistry
 from harness.skills.middleware import SkillsMiddleware
@@ -40,6 +43,92 @@ def tool_results(result):
 
 
 class MiddlewareTests(TestCase):
+    def test_tool_history_stops_after_largest_batch_meets_budget(self):
+        model = RecordingModel(responses=[AIMessage(content="Done.")])
+        agent = create_agent(
+            model,
+            middleware=[
+                ToolHistoryMiddleware(
+                    trigger_tokens=700,
+                    keep_recent_batches=0,
+                    policies={"lookup": ToolHistoryPolicy("omit")},
+                )
+            ],
+        )
+        history = [HumanMessage("Review outputs.")]
+        for call_id, content in (("small", "a" * 800), ("large", "b" * 4000)):
+            history.extend(
+                [
+                    AIMessage(
+                        "",
+                        tool_calls=[{"id": call_id, "name": "lookup", "args": {}}],
+                    ),
+                    ToolMessage(content, tool_call_id=call_id),
+                    AIMessage("Read."),
+                ]
+            )
+        first, second = tool_results(agent.invoke({"messages": history}))
+        sent_first, sent_second = tool_results({"messages": model.requests[0]})
+        self.assertEqual(sent_first.content, first.content)
+        self.assertEqual(sent_second.content, "[Earlier tool output omitted]")
+        self.assertEqual(second.content, "b" * 4000)
+
+    def test_async_tool_history_waits_for_model_response_and_preserves_errors(self):
+        @tool
+        def lookup() -> str:
+            """Read the source."""
+            return "result " * 200
+
+        model = RecordingModel(
+            responses=[
+                tool_call("lookup", {}),
+                AIMessage(content="Read."),
+                AIMessage(content="Done."),
+            ]
+        )
+        agent = create_agent(
+            model,
+            tools=[lookup],
+            middleware=[
+                ToolHistoryMiddleware(
+                    trigger_tokens=1,
+                    keep_recent_batches=0,
+                    policies={"lookup": ToolHistoryPolicy("omit")},
+                )
+            ],
+            checkpointer=InMemorySaver(),
+        )
+
+        async def invoke():
+            config = {"configurable": {"thread_id": "history"}}
+            await agent.ainvoke(
+                {
+                    "messages": [
+                        HumanMessage("Try lookup."),
+                        AIMessage(
+                            "",
+                            tool_calls=[{"id": "failed", "name": "lookup", "args": {}}],
+                        ),
+                        ToolMessage(
+                            "failure " * 200, tool_call_id="failed", status="error"
+                        ),
+                        AIMessage("Lookup failed."),
+                        HumanMessage("Try again."),
+                    ]
+                },
+                config,
+            )
+            return await agent.ainvoke(user_message("Continue."), config)
+
+        result = run(invoke())
+        failed, latest = tool_results({"messages": model.requests[1]})
+        self.assertEqual(failed.content, "failure " * 200)
+        self.assertEqual(latest.content, "result " * 200)
+        failed, old = tool_results({"messages": model.requests[2]})
+        self.assertEqual(failed.content, "failure " * 200)
+        self.assertEqual(old.content, "[Earlier tool output omitted]")
+        self.assertEqual(tool_results(result)[-1].content, "result " * 200)
+
     def test_token_estimate_weights_chinese_in_strings_and_text_blocks(self):
         agent = create_agent(
             RecordingModel(responses=[AIMessage(content="Done")]),
@@ -133,6 +222,62 @@ class MiddlewareTests(TestCase):
         self.assertIn("Prepare the checklist now.", first_model_request)
         self.assertNotIn("Original project brief", first_model_request)
         self.assertEqual(result["todos"], todos)
+
+    def test_async_task_notes_merge_parallel_updates_and_read_omitted_notes(self):
+        finding = {"key": "fact", "kind": "finding", "text": "Original finding"}
+        progress = {"key": "stage", "kind": "progress", "text": "Draft completed"}
+        other = [
+            {"key": f"decision-{index}", "kind": "decision", "text": "x" * 500}
+            for index in range(5)
+        ]
+        model = RecordingModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "finding",
+                            "name": "update_task_notes",
+                            "args": {"upsert": [finding]},
+                        },
+                        {
+                            "id": "progress",
+                            "name": "update_task_notes",
+                            "args": {"upsert": [progress]},
+                        },
+                    ],
+                ),
+                tool_call("update_task_notes", {"upsert": other}),
+                tool_call("read_task_notes", {"kind": "finding"}),
+                tool_call(
+                    "update_task_notes",
+                    {
+                        "upsert": [{**finding, "text": "Corrected finding"}],
+                        "remove": ["stage"],
+                    },
+                ),
+                AIMessage(content="Done."),
+            ]
+        )
+        agent = create_agent(model, middleware=[TaskNotesMiddleware()])
+        result = run(agent.ainvoke(user_message("Track the review.")))
+
+        after_parallel = [message.text for message in model.requests[1]]
+        self.assertTrue(any("Original finding" in text for text in after_parallel))
+        self.assertTrue(any("Draft completed" in text for text in after_parallel))
+        preview = next(
+            message.text
+            for message in model.requests[2]
+            if message.text.startswith("Saved task notes (")
+        )
+        self.assertLessEqual(len(preview.partition("\n")[2]), 2_000)
+        self.assertNotIn("Original finding", preview)
+        read_result = next(
+            msg for msg in tool_results(result) if msg.name == "read_task_notes"
+        )
+        self.assertEqual(json.loads(read_result.text), [finding])
+        self.assertEqual(result["task_notes"]["fact"]["text"], "Corrected finding")
+        self.assertNotIn("stage", result["task_notes"])
 
     def test_memory_is_shared_between_threads_for_the_same_user(self):
         store = InMemoryStore()
