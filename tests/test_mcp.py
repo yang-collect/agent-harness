@@ -12,10 +12,15 @@ from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import patch
 
 import uvicorn
+from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage, ToolMessage
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from harness.agents.configured import aopen_agent, open_agent
 from harness.config import ConfigError
+from server.app import create_app
 from tests.helpers import RecordingModel, tool_call
 
 _INPUT = {"messages": [{"role": "user", "content": "Find the document."}]}
@@ -228,6 +233,82 @@ class MCPIntegrationTests(_ConfigFiles, IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(page.text), {"title": "Overview"})
             self.assertEqual(
                 page.artifact, {"structured_content": {"title": "Overview"}}
+            )
+
+    async def test_workbench_approval_and_telemetry_use_native_config(self):
+        async with _http_server() as (url, requests):
+            self.write_global(server_url=url)
+            text = self.global_file.read_text(encoding="utf-8")
+            self.global_file.write_text(
+                text.replace(
+                    f"url: {url}\n",
+                    f"url: {url}\n    token_env: HARNESS_MCP_TEST_TOKEN\n",
+                ),
+                encoding="utf-8",
+            )
+            self.write_agent("mcp: {docs: [search]}\ntool_approval: {mcp: true}\n")
+            self.enterContext(
+                patch.dict(os.environ, {"HARNESS_MCP_TEST_TOKEN": "test-only"})
+            )
+            model = RecordingModel(
+                responses=[
+                    tool_call("docs__search", {"query": "approve"}),
+                    AIMessage(content="Done"),
+                    tool_call("docs__search", {"query": "reject"}),
+                    AIMessage(content="Done"),
+                ]
+            )
+            self.enterContext(patch("server.app.DemoModel", return_value=model))
+            exporter = InMemorySpanExporter()
+            provider = TracerProvider()
+            self.addCleanup(provider.shutdown)
+            provider.add_span_processor(SimpleSpanProcessor(exporter))
+            app = create_app(
+                self.global_file,
+                self.agent_file,
+                tracer=provider.get_tracer("mcp-test"),
+            )
+            async with (
+                app.router.lifespan_context(app),
+                AsyncClient(
+                    transport=ASGITransport(app=app), base_url="http://localhost"
+                ) as client,
+            ):
+                session = (await client.post("/api/sessions")).json()["id"]
+
+                async def submit(**body):
+                    response = await client.post(
+                        f"/api/sessions/{session}/run", json=body
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertTrue(
+                        response.text.strip().splitlines()[-2].endswith("state"),
+                        response.text,
+                    )
+                    return json.loads(response.text.strip().splitlines()[-1][6:])
+
+                (pending,) = (await submit(message="Search for approve"))["pending"]
+                self.assertEqual(pending["name"], "docs__search")
+                self.assertEqual(requests["tools"], [])
+                state = await submit(resume={pending["id"]: {"type": "approve"}})
+                self.assertIn(
+                    "Found: approve", [message["text"] for message in state["messages"]]
+                )
+                (pending,) = (await submit(message="Search for reject"))["pending"]
+                await submit(resume={pending["id"]: {"type": "reject"}})
+
+            self.assertEqual(requests["tools"], [("search", "approve")])
+            self.assertEqual(set(requests["authorization"]), {b"Bearer test-only"})
+            spans = exporter.get_finished_spans()
+            (span,) = [
+                span
+                for span in spans
+                if span.attributes.get("harness.tool.source") == "mcp"
+            ]
+            self.assertEqual(span.attributes["harness.mcp.server"], "docs")
+            self.assertEqual(span.attributes["harness.mcp.tool"], "search")
+            self.assertNotIn(
+                "test-only", "".join(str(span.attributes) for span in spans)
             )
 
     async def test_budget_errors_and_validation_are_attributed_without_replaying_calls(

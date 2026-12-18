@@ -21,6 +21,8 @@ from opentelemetry.context import Context
 from pydantic import BaseModel
 
 from harness._internal import SUBAGENT_RUN_METADATA_KEY
+from harness.limits import CallBudget, CallLimitExceededError
+from harness.mcp import MCPToolError
 from harness.usage import TokenUsageCallbackHandler
 
 _LOGGER = logging.getLogger(__name__)
@@ -70,24 +72,30 @@ def _langfuse_trace_options():
 
 
 @contextmanager
-def open_otlp_telemetry(*, export_traces=True, export_logs=True):
+def open_otlp_telemetry(
+    *,
+    endpoint: str | None = None,
+    protocol: str = "http/protobuf",
+    export_traces: bool = True,
+    export_logs: bool = True,
+):
     """配置 OTLP/HTTP 导出器,追踪可选择直连 Langfuse 导出。"""
     if getenv("OTEL_SDK_DISABLED", "").lower() == "true":
         yield None
         return
 
-    endpoint = getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-    traces_endpoint = getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or endpoint
-    logs_endpoint = getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") or endpoint
+    env_endpoint = getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    traces_endpoint = getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or env_endpoint
+    logs_endpoint = getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") or env_endpoint
     # 兼容标准 OTEL 环境变量:显式设为 none 时关闭对应信号。
     export_traces = export_traces and getenv("OTEL_TRACES_EXPORTER") != "none"
     export_logs = export_logs and getenv("OTEL_LOGS_EXPORTER") != "none"
-    # 未配置追踪端点时,尝试回退到 Langfuse 直连导出。
+    # 显式配置 Langfuse 直连时,覆盖 YAML 中的默认追踪地址。
     langfuse = (
         _langfuse_trace_options() if export_traces and not traces_endpoint else {}
     )
-    export_traces = export_traces and bool(traces_endpoint or langfuse)
-    export_logs = export_logs and bool(logs_endpoint)
+    export_traces = export_traces and bool(traces_endpoint or langfuse or endpoint)
+    export_logs = export_logs and bool(logs_endpoint or endpoint)
     if not (export_traces or export_logs):
         yield None
         return
@@ -111,10 +119,11 @@ def open_otlp_telemetry(*, export_traces=True, export_logs=True):
         lp = LoggerProvider(resource=resource, shutdown_on_exit=False)
         stack.callback(lp.shutdown)
         # 追踪与日志两条信号链分别装配导出器;Langfuse 选项只作用于追踪。
-        for enabled, signal, options, exporter, processor, add in (
+        for enabled, signal, signal_endpoint, options, exporter, processor, add in (
             (
                 export_traces,
                 "TRACES",
+                traces_endpoint,
                 langfuse,
                 OTLPSpanExporter,
                 BatchSpanProcessor,
@@ -123,6 +132,7 @@ def open_otlp_telemetry(*, export_traces=True, export_logs=True):
             (
                 export_logs,
                 "LOGS",
+                logs_endpoint,
                 {},
                 OTLPLogExporter,
                 BatchLogRecordProcessor,
@@ -131,15 +141,17 @@ def open_otlp_telemetry(*, export_traces=True, export_logs=True):
         ):
             if not enabled:
                 continue
-            protocol = getenv(f"OTEL_EXPORTER_OTLP_{signal}_PROTOCOL") or getenv(
-                "OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"
+            signal_protocol = getenv(f"OTEL_EXPORTER_OTLP_{signal}_PROTOCOL") or getenv(
+                "OTEL_EXPORTER_OTLP_PROTOCOL", protocol
             )
             # 本模块只装配 HTTP/protobuf 形式的导出器,其他协议一律告警后跳过。
-            if not options and protocol != "http/protobuf":
+            if not options and signal_protocol != "http/protobuf":
                 _LOGGER.warning(
                     "Harness OTLP %s exporter requires http/protobuf", signal.lower()
                 )
                 continue
+            if not options and not signal_endpoint and endpoint is not None:
+                options = {"endpoint": f"{endpoint.rstrip('/')}/v1/{signal.lower()}"}
             try:
                 add(processor(exporter(**options)))
             except Exception as error:  # noqa: BLE001
@@ -245,6 +257,8 @@ def _outcome(error):
         return "cancelled"
     if isinstance(error, GraphInterrupt):
         return "interrupted"
+    if isinstance(error, CallLimitExceededError):
+        return "blocked"
     return "error"
 
 
@@ -266,7 +280,14 @@ class ExecutionTelemetry(BaseCallbackHandler):
     run_inline = True
 
     def __init__(
-        self, tracer: trace.Tracer, logger: Logger | None, name, inputs, config
+        self,
+        tracer: trace.Tracer,
+        logger: Logger | None,
+        name,
+        inputs,
+        config,
+        *,
+        budget: CallBudget | None = None,
     ):
         self._tracer = tracer
         self._logger = logger
@@ -277,7 +298,10 @@ class ExecutionTelemetry(BaseCallbackHandler):
         self._parents = {}
         self._tool_runs = set()
         self._partial = {}
-        self._counts = {"model_calls": 0, "tool_calls": 0}
+        self._budget = budget
+        self._model_runs = set()
+        self._reported_model_blocks = set()
+        self._tool_calls = 0
         self._interrupts = {}
         self._tool_errors = {}
         self._output = None
@@ -454,10 +478,22 @@ class ExecutionTelemetry(BaseCallbackHandler):
             serialized, input_str, run_id=run_id, metadata=metadata
         )
         name = serialized["name"]
+        mcp = (metadata or {}).get("mcp") or {}
+        mcp_attributes = (
+            {
+                "harness.tool.source": "mcp",
+                "harness.mcp.server": mcp["server_alias"],
+                "harness.mcp.tool": mcp["tool_name"],
+            }
+            if isinstance(mcp, Mapping)
+            and isinstance(mcp.get("server_alias"), str)
+            and isinstance(mcp.get("tool_name"), str)
+            else {}
+        )
         with self._lock:
             # 记录工具运行 ID,供后续判断 chain 是否发生在工具之下(委派场景)。
             self._tool_runs.add(run_id)
-            self._counts["tool_calls"] += 1
+            self._tool_calls += 1
             self._start(
                 "harness.tool.call",
                 "tool",
@@ -469,6 +505,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
                     "gen_ai.tool.name": name,
                     "langfuse.observation.metadata.tool_name": name,
                     **({"gen_ai.tool.call.id": tool_call_id} if tool_call_id else {}),
+                    **mcp_attributes,
                 },
             )
 
@@ -487,6 +524,11 @@ class ExecutionTelemetry(BaseCallbackHandler):
     def on_tool_error(self, error, *, run_id, **kwargs):
         self._usage.on_tool_error(run_id=run_id)
         with self._lock:
+            if (
+                isinstance(error, MCPToolError)
+                and (span := self._steps.get(run_id)) is not None
+            ):
+                span.set_attribute("harness.mcp.error.kind", error.kind)
             self._end(run_id, error=error)
 
     def on_chat_model_start(
@@ -508,20 +550,11 @@ class ExecutionTelemetry(BaseCallbackHandler):
         )
         metadata = metadata or {}
         attrs = {"gen_ai.operation.name": "chat"}
-        if model := metadata.get("ls_model_name"):
-            attrs.update(
-                {
-                    "gen_ai.request.model": model,
-                    "langfuse.observation.model.name": model,
-                }
-            )
-        if provider := metadata.get("ls_provider"):
-            attrs["gen_ai.provider.name"] = provider
         if metadata.get("lc_source") == "summarization":
             # 标记由摘要 Middleware 发起的调用,便于区分模型用途。
             attrs["harness.llm.purpose"] = "summarization"
         with self._lock:
-            self._counts["model_calls"] += 1
+            self._model_runs.add(run_id)
             self._start(
                 "gen_ai.chat",
                 "generation",
@@ -555,10 +588,43 @@ class ExecutionTelemetry(BaseCallbackHandler):
         self._usage.on_llm_error(error, run_id=run_id, response=response)
         self._finish_model(run_id, response, error)
 
+    def _record_blocked_model(self, run_id, error, span=None):
+        if run_id in self._reported_model_blocks:
+            return
+        self._reported_model_blocks.add(run_id)
+        attrs = {
+            "langchain.run_id": str(run_id),
+            "harness.limit.dimension": error.dimension,
+            "harness.limit.value": error.limit,
+            "harness.executed": False,
+        }
+        if span is not None:
+            span.set_attributes(
+                {
+                    **attrs,
+                    "langfuse.observation.type": "span",
+                }
+            )
+        target = self._root if span is None else span
+        target.add_event("harness.limit.blocked", attributes=attrs)
+        self._event(
+            target, "harness.limit.blocked", severity=SeverityNumber.WARN, **attrs
+        )
+
     def _finish_model(self, run_id, response, error=None, outcome=None):
         """结束一次模型调用的 Span,补齐缓存命中、模型名与 Token 用量等属性。"""
         with self._lock:
             span = self._steps.get(run_id)
+            if (
+                self._budget is not None
+                and run_id in self._model_runs
+                and response is None
+            ):
+                blocked = self._budget.blocked_model_calls().get(run_id)
+                if blocked is not None:
+                    self._record_blocked_model(run_id, blocked, span)
+                    self._end(run_id, outcome="blocked")
+                    return
             if span is not None and (call := self._usage.get_call(run_id)) is not None:
                 span.set_attributes(
                     {
@@ -566,12 +632,19 @@ class ExecutionTelemetry(BaseCallbackHandler):
                         "harness.llm.caller": call.caller,
                     }
                 )
+                if call.provider:
+                    span.set_attributes(
+                        {
+                            "gen_ai.provider.name": call.provider,
+                            "langfuse.observation.metadata.provider": call.provider,
+                        }
+                    )
+                if call.request_model:
+                    span.set_attribute("gen_ai.request.model", call.request_model)
                 if call.response_model:
                     span.set_attribute("gen_ai.response.model", call.response_model)
-                    if not call.request_model:
-                        span.set_attribute(
-                            "langfuse.observation.model.name", call.response_model
-                        )
+                if model := call.request_model or call.response_model:
+                    span.set_attribute("langfuse.observation.model.name", model)
                 if call.usage:
                     counts = {
                         key: call.usage[f"{key}_tokens"]
@@ -691,6 +764,14 @@ class ExecutionTelemetry(BaseCallbackHandler):
                     error,
                     "cancelled" if outcome == "cancelled" else "incomplete",
                 )
+            blocked = (
+                self._budget.blocked_model_calls() if self._budget is not None else {}
+            )
+            for run_id, rejection in blocked.items():
+                self._record_blocked_model(run_id, rejection)
+            model_runs = self._model_runs - blocked.keys()
+            if self._budget is not None:
+                model_runs &= self._budget.admitted_model_calls()
             result = self._result(self._output)
             if self._interrupts:
                 result = {
@@ -708,7 +789,8 @@ class ExecutionTelemetry(BaseCallbackHandler):
             attrs = {
                 "harness.outcome": outcome,
                 "harness.duration_ms": (monotonic() - self._started) * 1000,
-                **{f"harness.{key}": count for key, count in self._counts.items()},
+                "harness.model_calls": len(model_runs),
+                "harness.tool_calls": self._tool_calls,
             }
             if usage.reported_calls:
                 attrs.update(
@@ -717,6 +799,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
                         for key in ("input_tokens", "output_tokens")
                     }
                 )
+            self._root.set_attributes(attrs)
             self._event(
                 self._root,
                 "harness.run.finished",

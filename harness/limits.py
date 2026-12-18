@@ -3,6 +3,7 @@
 from collections.abc import Awaitable, Callable, Iterable
 from threading import Lock
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.callbacks import BaseCallbackHandler
@@ -40,12 +41,22 @@ class CallBudget(BaseCallbackHandler):
     def __init__(self, limits: dict[str, int]) -> None:
         self._limits = limits
         self._remaining = limits.copy()
+        self._blocked_models: dict[UUID, CallLimitExceededError] = {}
+        self._admitted_models: set[UUID] = set()
         self._lock = Lock()
 
-    def _start_model(self, *args: Any, **kwargs: Any) -> None:
-        self._spend(("total_calls", "llm_calls"))
+    def _start_model(self, *args: Any, run_id: UUID, **kwargs: Any) -> None:
+        self._spend(("total_calls", "llm_calls"), model_run_id=run_id)
 
     on_chat_model_start = on_llm_start = _start_model
+
+    def blocked_model_calls(self) -> dict[UUID, CallLimitExceededError]:
+        with self._lock:
+            return self._blocked_models.copy()
+
+    def admitted_model_calls(self) -> set[UUID]:
+        with self._lock:
+            return self._admitted_models.copy()
 
     def spend_tool(self, *, mcp: bool) -> None:
         dimensions = ("total_calls", "tool_calls")
@@ -53,16 +64,23 @@ class CallBudget(BaseCallbackHandler):
             dimensions += ("mcp_calls",)
         self._spend(dimensions)
 
-    def _spend(self, dimensions: tuple[str, ...]) -> None:
+    def _spend(
+        self, dimensions: tuple[str, ...], *, model_run_id: UUID | None = None
+    ) -> None:
         with self._lock:
             # 先整体检查再统一扣减:若边扣减边检查,前一个维度已扣减而
             # 后一个维度超限时,会留下部分扣减的不一致状态。
             for dimension in dimensions:
                 if self._remaining.get(dimension) == 0:
-                    raise CallLimitExceededError(dimension, self._limits[dimension])
+                    error = CallLimitExceededError(dimension, self._limits[dimension])
+                    if model_run_id is not None:
+                        self._blocked_models[model_run_id] = error
+                    raise error
             for dimension in dimensions:
                 if dimension in self._remaining:
                     self._remaining[dimension] -= 1
+            if model_run_id is not None:
+                self._admitted_models.add(model_run_id)
 
 
 class ToolCallBudgetMiddleware(AgentMiddleware):

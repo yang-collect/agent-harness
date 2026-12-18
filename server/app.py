@@ -1,5 +1,6 @@
 """本地 Agent 工作台的 HTTP 与 SSE 接口入口。"""
 
+import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
@@ -18,6 +19,7 @@ from starlette.types import Receive, Scope, Send
 
 from harness.agents.configured import aopen_agent
 from harness.community.telemetry import open_otlp_telemetry
+from harness.config import load_global_config
 
 from .demo import DemoModel
 from .sessions import (
@@ -70,11 +72,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        global_settings = await asyncio.to_thread(load_global_config, selected_config)
         async with AsyncExitStack() as stack:
             # 只有调用方未注入 tracer/logger（如测试场景）时才开启 OTLP 导出。
             configured = stack.enter_context(
                 open_otlp_telemetry(
-                    export_traces=tracer is None, export_logs=telemetry_logger is None
+                    endpoint=global_settings.telemetry.endpoint,
+                    protocol=global_settings.telemetry.protocol,
+                    export_traces=tracer is None,
+                    export_logs=telemetry_logger is None,
                 )
             )
             # configured 为 None 表示未启用 OTLP，此时退回到调用方传入（或空）的 tracer/logger。
@@ -88,6 +94,7 @@ def create_app(
                     checkpointer=InMemorySaver(),
                     tracer=tracer or env_tracer,
                     telemetry_logger=telemetry_logger or env_logger,
+                    global_settings=global_settings,
                 )
             )
             app.state.sessions = WorkspaceSessions(app.state.graph)

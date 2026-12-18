@@ -1,11 +1,15 @@
+import asyncio
 import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from httpx import ASGITransport, AsyncClient
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage
+from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import START, MessagesState, StateGraph
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
@@ -22,11 +26,320 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from requests import Response
 
 from harness.agents.execution import open_execution
-from server.app import create_app
-from tests.helpers import RecordingModel
+from harness.agents.subagents import SubagentsMiddleware, SubagentSpec
+from harness.limits import CallLimitExceededError
+from server.app import CONFIG_DIR, create_app
+from tests.helpers import RecordingModel, tool_call
 
 
 class SessionTelemetryTests(IsolatedAsyncioTestCase):
+    async def test_cancelled_model_start_before_budget_is_excluded_from_count(self):
+        started = asyncio.Event()
+
+        class PendingStart(AsyncCallbackHandler):
+            run_inline = True
+
+            async def on_chat_model_start(self, *args, **kwargs):
+                started.set()
+                await asyncio.Future()
+
+        model = RecordingModel(
+            responses=[AIMessage(content="Unused")], callbacks=[PendingStart()]
+        )
+        spans = InMemorySpanExporter()
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        provider.add_span_processor(SimpleSpanProcessor(spans))
+        with open_execution(
+            create_agent(model),
+            limits={"llm_calls": 0},
+            tracer=provider.get_tracer("test"),
+            logger=None,
+        ) as agent:
+            task = asyncio.create_task(agent.ainvoke({"messages": [("user", "Stop.")]}))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertEqual(model.requests, [])
+        (root,) = (
+            span
+            for span in spans.get_finished_spans()
+            if span.name == "harness.agent.run"
+        )
+        self.assertEqual(root.attributes["harness.outcome"], "cancelled")
+        self.assertEqual(root.attributes["harness.model_calls"], 0)
+
+    async def test_blocked_model_calls_are_excluded_from_executed_count(self):
+        for limit in (0, 1, 2):
+            with self.subTest(limit=limit):
+                spans = InMemorySpanExporter()
+                provider = TracerProvider()
+                self.addCleanup(provider.shutdown)
+                provider.add_span_processor(SimpleSpanProcessor(spans))
+                logs = InMemoryLogRecordExporter()
+                logger_provider = LoggerProvider()
+                self.addCleanup(logger_provider.shutdown)
+                logger_provider.add_log_record_processor(SimpleLogRecordProcessor(logs))
+                child = RecordingModel(responses=[AIMessage(content="Changed")])
+                first = tool_call("delegate", {"name": "editor", "task": "Edit."})
+                if limit == 2:
+                    first = AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": role,
+                                "name": "delegate",
+                                "args": {"name": role, "task": "Edit."},
+                            }
+                            for role in ("editor", "reviewer")
+                        ],
+                    )
+                parent = RecordingModel(responses=[first])
+                raw = create_agent(
+                    parent,
+                    middleware=[
+                        SubagentsMiddleware(
+                            [
+                                SubagentSpec(role, "Edit", "Edit clearly.", model=child)
+                                for role in ("editor", "reviewer")
+                            ]
+                        ),
+                    ],
+                )
+                with (
+                    open_execution(
+                        raw,
+                        limits={"llm_calls": limit},
+                        tracer=provider.get_tracer("test"),
+                        logger=logger_provider.get_logger("test"),
+                    ) as agent,
+                    self.assertRaises(CallLimitExceededError),
+                ):
+                    await agent.ainvoke({"messages": [("user", "Edit.")]})
+                self.assertEqual(len(parent.requests), int(limit > 0))
+                self.assertEqual(len(child.requests), int(limit > 1))
+                records = [entry.log_record for entry in logs.get_finished_logs()]
+                (finished,) = (
+                    record
+                    for record in records
+                    if record.event_name == "harness.run.finished"
+                )
+                self.assertEqual(finished.attributes["harness.model_calls"], limit)
+                self.assertEqual(finished.attributes["harness.outcome"], "blocked")
+                (blocked,) = (
+                    record
+                    for record in records
+                    if record.event_name == "harness.limit.blocked"
+                )
+                self.assertEqual(
+                    blocked.attributes["harness.limit.dimension"], "llm_calls"
+                )
+                self.assertEqual(blocked.attributes["harness.limit.value"], limit)
+                (attempt,) = (
+                    span
+                    for span in spans.get_finished_spans()
+                    if span.attributes.get("langchain.run_id")
+                    == blocked.attributes["langchain.run_id"]
+                )
+                self.assertEqual(attempt.attributes["harness.outcome"], "blocked")
+                self.assertIs(attempt.attributes["harness.executed"], False)
+                self.assertEqual(len(attempt.events), 1)
+                self.assertEqual(attempt.events[0].name, "harness.limit.blocked")
+
+    async def test_nested_stream_without_explicit_config_preserves_default_mode(self):
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        observed = []
+        for tracer in (None, provider.get_tracer("test")):
+            agent = create_agent(RecordingModel(responses=[AIMessage(content="Done")]))
+            with open_execution(agent, limits={}, tracer=tracer, logger=None) as graph:
+
+                async def run_agent(state: MessagesState):
+                    observed.append(
+                        [tuple(chunk) async for chunk in graph.astream(state)]
+                    )
+                    return {}
+
+                workflow = StateGraph(MessagesState)
+                workflow.add_node("run_agent", run_agent)
+                workflow.add_edge(START, "run_agent")
+                await workflow.compile().ainvoke({"messages": [("user", "test")]})
+        self.assertEqual(observed, [[("model",)], [("model",)]])
+
+    async def test_nested_stream_observes_its_own_namespace(self):
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        logs = LoggerProvider()
+        self.addCleanup(logs.shutdown)
+        exporter = InMemoryLogRecordExporter()
+        logs.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+
+        def report_error(state):
+            return {
+                "messages": [ToolMessage("Failed", status="error", tool_call_id="1")]
+            }
+
+        inner = StateGraph(MessagesState)
+        inner.add_node("report_error", report_error)
+        inner.add_edge(START, "report_error")
+        with open_execution(
+            inner.compile(),
+            limits={},
+            tracer=provider.get_tracer("test"),
+            logger=logs.get_logger("test"),
+        ) as graph:
+            for options in ({"version": "v2"}, {"subgraphs": True}):
+                received = []
+
+                async def run_graph(
+                    state: MessagesState,
+                    config: RunnableConfig,
+                    *,
+                    options=options,
+                    received=received,
+                ):
+                    for _ in range(2):
+                        async for chunk in graph.astream(
+                            state, config, stream_mode=["updates"], **options
+                        ):
+                            received.append(chunk)
+                    return {}
+
+                outer = StateGraph(MessagesState)
+                outer.add_node("run_graph", run_graph)
+                outer.add_edge(START, "run_graph")
+                await outer.compile().ainvoke({"messages": [("user", "test")]})
+                self.assertEqual(len(received), 2)
+                self.assertEqual(
+                    received[0]["type"] if "version" in options else received[0][1],
+                    "updates",
+                )
+        records = [
+            record.log_record.event_name for record in exporter.get_finished_logs()
+        ]
+        self.assertEqual(records.count("harness.tool.error_result"), 4)
+
+    async def test_configured_model_identity_is_exported_for_adapters_missing_a_name(
+        self,
+    ):
+        config = Path(self.enterContext(TemporaryDirectory())) / "global.yaml"
+        config.write_text(
+            "models:\n  default:\n    protocol: local-demo\n"
+            "    model: gateway-model\n    provider: gateway-vendor\n",
+            encoding="utf-8",
+        )
+        model = RecordingModel(
+            responses=[
+                AIMessage(
+                    content="Hello",
+                    response_metadata={"model": "resolved-model"},
+                    usage_metadata={
+                        "input_tokens": 7,
+                        "output_tokens": 3,
+                        "total_tokens": 10,
+                    },
+                )
+            ]
+        )
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        app = create_app(config, tracer=provider.get_tracer("test"))
+        self.enterContext(patch("server.app.DemoModel", return_value=model))
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://localhost"
+            ) as client,
+        ):
+            session_id = (await client.post("/api/sessions")).json()["id"]
+            response = await client.post(
+                f"/api/sessions/{session_id}/run", json={"message": "Hello"}
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("event: error", response.text)
+
+        (span,) = (s for s in exporter.get_finished_spans() if s.name == "gen_ai.chat")
+        self.assertEqual(span.attributes["gen_ai.provider.name"], "gateway-vendor")
+        self.assertEqual(
+            span.attributes["langfuse.observation.metadata.provider"], "gateway-vendor"
+        )
+        self.assertEqual(span.attributes["gen_ai.request.model"], "gateway-model")
+        self.assertEqual(span.attributes["gen_ai.response.model"], "resolved-model")
+        self.assertEqual(
+            span.attributes["langfuse.observation.model.name"], "gateway-model"
+        )
+        self.assertEqual(span.attributes["gen_ai.usage.total_tokens"], 10)
+
+    async def test_workspace_exports_to_yaml_collector_with_environment_overrides(self):
+        config = Path(self.enterContext(TemporaryDirectory())) / "global.yaml"
+        config.write_text(
+            (CONFIG_DIR / "demo.yaml").read_text(encoding="utf-8")
+            + "\ntelemetry:\n  endpoint: http://collector.example.com:4318/\n"
+            "  protocol: http/protobuf\n",
+            encoding="utf-8",
+        )
+
+        for env, expected_urls in (
+            (
+                {},
+                {
+                    "http://collector.example.com:4318/v1/traces",
+                    "http://collector.example.com:4318/v1/logs",
+                },
+            ),
+            (
+                {
+                    "OTEL_EXPORTER_OTLP_ENDPOINT": "https://deployment.example.com/otlp",
+                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://traces.example.com/ingest",
+                },
+                {
+                    "https://traces.example.com/ingest",
+                    "https://deployment.example.com/otlp/v1/logs",
+                },
+            ),
+            (
+                {
+                    "LANGFUSE_BASE_URL": "https://langfuse.example.com",
+                    "LANGFUSE_PUBLIC_KEY": "pk-test",
+                    "LANGFUSE_SECRET_KEY": "sk-test",
+                },
+                {
+                    "https://langfuse.example.com/api/public/otel/v1/traces",
+                    "http://collector.example.com:4318/v1/logs",
+                },
+            ),
+        ):
+            with (
+                self.subTest(env=sorted(env)),
+                patch.dict(os.environ, env, clear=True),
+                patch("requests.sessions.Session.send") as send,
+            ):
+                response = Response()
+                response.status_code = 200
+                send.return_value = response
+                app = create_app(config)
+                async with (
+                    app.router.lifespan_context(app),
+                    AsyncClient(
+                        transport=ASGITransport(app=app), base_url="http://localhost"
+                    ) as client,
+                ):
+                    session_id = (await client.post("/api/sessions")).json()["id"]
+                    result = await client.post(
+                        f"/api/sessions/{session_id}/run", json={"message": "Hello"}
+                    )
+                    self.assertEqual(result.status_code, 200)
+                    self.assertNotIn("event: error", result.text)
+
+                self.assertEqual(
+                    {call.args[0].url for call in send.call_args_list}, expected_urls
+                )
+
     async def test_langfuse_exports_session_traces_without_collector(self):
         requests = []
 

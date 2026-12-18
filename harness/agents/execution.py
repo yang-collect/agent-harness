@@ -8,7 +8,11 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.callbacks.manager import BaseCallbackManager
 from langchain_core.runnables import RunnableConfig
 from langgraph._internal._config import ensure_config
-from langgraph._internal._constants import CONFIG_KEY_TASK_ID
+from langgraph._internal._constants import (
+    CONFIG_KEY_CHECKPOINT_NS,
+    CONFIG_KEY_TASK_ID,
+    NS_SEP,
+)
 from langgraph.graph.state import CompiledStateGraph
 from opentelemetry._logs import Logger
 from opentelemetry.trace import Tracer
@@ -79,22 +83,28 @@ class _AgentGraph(CompiledStateGraph):
         self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
     ) -> Iterator[Any]:
         with self._execution(input, config) as (run_config, execution):
+            modes = self._requested_modes(kwargs, config)
             if execution is None:
-                yield from super().stream(input, run_config, **kwargs)
+                yield from super().stream(
+                    input, run_config, **{**kwargs, "stream_mode": modes}
+                )
                 return
-            modes, options = self._instrumented_modes(kwargs, run_config)
+            namespace = self._run_namespace(run_config)
+            options = self._instrumented_options(kwargs, modes)
             with closing(super().stream(input, run_config, **options)) as stream:
                 for chunk in stream:
-                    yield from self._observe(execution, modes, kwargs, chunk)
+                    yield from self._observe(execution, modes, kwargs, chunk, namespace)
 
     async def astream(
         self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
     ) -> AsyncIterator[Any]:
         with self._execution(input, config) as (run_config, execution):
-            modes, options = (
-                self._instrumented_modes(kwargs, run_config)
-                if execution
-                else (None, kwargs)
+            modes = self._requested_modes(kwargs, config)
+            namespace = self._run_namespace(run_config)
+            options = (
+                self._instrumented_options(kwargs, modes)
+                if execution is not None
+                else {**kwargs, "stream_mode": modes}
             )
             async with aclosing(
                 super().astream(input, run_config, **options)
@@ -104,7 +114,7 @@ class _AgentGraph(CompiledStateGraph):
                         yield chunk
                     else:
                         for public_chunk in self._observe(
-                            execution, modes, kwargs, chunk
+                            execution, modes, kwargs, chunk, namespace
                         ):
                             yield public_chunk
 
@@ -114,13 +124,17 @@ class _AgentGraph(CompiledStateGraph):
     ) -> Iterator[tuple[RunnableConfig, ExecutionTelemetry | None]]:
         """为本次调用装配回调(预算与遥测),并在结束时统一收尾。"""
         config = ensure_config(self.config, config)
-        handlers: list[BaseCallbackHandler] = (
-            [CallBudget(self._call_limits)] if self._call_limits else []
-        )
+        budget = CallBudget(self._call_limits) if self._call_limits else None
+        handlers: list[BaseCallbackHandler] = [budget] if budget is not None else []
         execution = None
         if self._tracer is not None:
             execution = ExecutionTelemetry(
-                self._tracer, self._logger, self.get_name(), inputs, config
+                self._tracer,
+                self._logger,
+                self.get_name(),
+                inputs,
+                config,
+                budget=budget,
             )
             # 固定本次运行的 run_id,让回调层能把它识别为根节点。
             config["run_id"] = execution.callback_id
@@ -145,25 +159,37 @@ class _AgentGraph(CompiledStateGraph):
             if execution is not None:
                 execution.finish(error)
 
-    def _instrumented_modes(self, options, config: RunnableConfig):
-        """在用户请求的流模式上追加 updates,供遥测观测中断与工具错误结果。"""
+    def _requested_modes(self, options, config: RunnableConfig | None):
+        """沿用 LangGraph 依据调用方配置选取的默认流模式。"""
         modes = options.get("stream_mode")
         if modes is None:
-            # 从其他图的节点内部调用时,LangGraph 默认输出完整状态。
             modes = (
                 "values"
-                if CONFIG_KEY_TASK_ID in config.get("configurable", {})
+                if CONFIG_KEY_TASK_ID in (config or {}).get("configurable", {})
                 else self.stream_mode
             )
+        return modes
+
+    @staticmethod
+    def _run_namespace(config: RunnableConfig) -> tuple[str, ...]:
+        configurable = config.get("configurable", {})
+        if CONFIG_KEY_TASK_ID not in configurable:
+            return ()
+        namespace = configurable.get(CONFIG_KEY_CHECKPOINT_NS)
+        return tuple(namespace.split(NS_SEP)) if namespace else ()
+
+    @staticmethod
+    def _instrumented_options(options, modes):
+        """追加 updates，供遥测观测中断与工具错误。"""
         requested = [modes] if isinstance(modes, str) else list(modes)
-        return modes, {
+        return {
             **options,
             # 追加 updates 模式;去重防止用户已配置时重复请求。
             "stream_mode": list(dict.fromkeys([*requested, "updates"])),
         }
 
     @staticmethod
-    def _observe(execution, modes, options, chunk):
+    def _observe(execution, modes, options, chunk, run_namespace):
         """处理单个流块:先让遥测观测 updates,再按原始请求格式透传。"""
         v2 = options.get("version") == "v2"
         subgraphs = options.get("subgraphs")
@@ -173,9 +199,14 @@ class _AgentGraph(CompiledStateGraph):
             namespace, mode, data = chunk
         else:
             mode, data = chunk
-            namespace = ()
-        if mode == "updates" and not namespace:
-            # 只观测根图层的 updates,Subgraph 内部的更新不在此处理。
+            namespace = run_namespace
+        # 同一节点多次调用子图时，LangGraph 在本层命名空间末尾追加纯数字计数。
+        same_namespace = namespace == run_namespace or (
+            bool(run_namespace)
+            and namespace[:-1] == run_namespace
+            and namespace[-1].isdecimal()
+        )
+        if mode == "updates" and same_namespace:
             execution.observe_update(data)
         requested = mode == modes if isinstance(modes, str) else mode in modes
         if not requested:
