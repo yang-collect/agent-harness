@@ -91,7 +91,7 @@ Span 名固定，模型名、工具名、子 Agent 名放属性。设置 `langfu
 | 调度返回 | 在外层读取最终 `ToolMessage` 或 `Command.update.messages`、工具错误分类及限额元数据。`ToolMessage.artifact` 按载荷规则处理。预算拦截、未知工具、参数校验失败和审批拒绝标记 `executed=false`。工具报告失败但本身已执行时，标记 `executed=true` 并保留结果。 |
 | 模型读到结果 | 在 `ToolOutputMiddleware.before_model` 和 `abefore_model` 的共同实现中记录被改变的结果，用 `tool_call_id` 标识。事件带裁剪原因、前后内容或引用、字节数和配置限额。下一次 LLM input 里能看到最终内容，包括空字符串和摘要替换后的上下文。 |
 
-工具 span 的 `input` 和 `output` 保持结构化。参数值改变时保留 `requested_arguments` 和 `executed_arguments`。返回值改变时保留 `execution_result` 或 `execution_error`，以及 `agent_result`。值相同可复用记录。可用 `gen_ai.tool.name`、`gen_ai.tool.call.id`、`harness.tool.source`（`tool`、`mcp`、`subagent`）、`harness.executed` 检索。MCP 来源沿用已注册的工具配置，子 Agent 来源沿用 `delegate` 元数据。[工具错误归因](../harness/middleware/tool_errors.py#L33) · [工具限额](../harness/limits.py#L113) · [工具结果裁剪](../harness/middleware/tool_output.py#L29)
+工具 span 的 `input` 和 `output` 保持结构化。参数值改变时保留 `requested_arguments` 和 `executed_arguments`。返回值改变时保留 `execution_result` 或 `execution_error`，以及 `agent_result`。值相同可复用记录。可用 `gen_ai.tool.name`、`gen_ai.tool.call.id`、`harness.tool.source`（`tool`、`mcp`、`subagent`）、`harness.executed` 检索。遥测从角色绑定的工具元数据读取来源，直接在 Python 中构造的普通工具默认使用 `tool`。原生 MCP 调用另外记录 `harness.mcp.server` 和 `harness.mcp.tool`，对应服务别名和远端工具名。 [工具错误归因](../harness/middleware/tool_errors.py#L33) · [工具限额](../harness/limits.py#L113) · [工具结果裁剪](../harness/middleware/tool_output.py#L43)
 
 ## OTel 日志字段
 

@@ -20,6 +20,9 @@ from langchain_core.outputs import (
 from langchain_core.utils.utils import LC_ID_PREFIX
 
 from ._internal import (
+    LC_AGENT_NAME_METADATA_KEY,
+    LC_SOURCE_METADATA_KEY,
+    LC_SOURCE_SUMMARIZATION,
     MODEL_NAME_METADATA_KEY,
     MODEL_PROVIDER_METADATA_KEY,
     SUBAGENT_RUN_METADATA_KEY,
@@ -165,11 +168,12 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
                 self._pending[run_id] = _ModelCall(
                     run_id=run_id,
                     parent_run_id=parent_run_id,
-                    agent_name=_name(metadata.get("lc_agent_name")),
+                    agent_name=_name(metadata.get(LC_AGENT_NAME_METADATA_KEY)),
                     caller="tool" if parent_run_id in self._tool_scopes else "agent",
                     purpose=(
                         "summarization"
-                        if metadata.get("lc_source") == "summarization"
+                        if metadata.get(LC_SOURCE_METADATA_KEY)
+                        == LC_SOURCE_SUMMARIZATION
                         else "chat"
                     ),
                     provider=_name(metadata.get(MODEL_PROVIDER_METADATA_KEY))

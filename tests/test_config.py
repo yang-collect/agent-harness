@@ -171,7 +171,7 @@ class ConfigTests(TestCase):
             ):
                 pass
 
-    def test_unknown_history_tool_warns_without_rejecting_legacy_policy(self):
+    def test_unknown_history_tool_is_rejected_with_config_path(self):
         self.agent_file.write_text(
             "model: main\ntools: [current_time]\n"
             "tool_history:\n  trigger_tokens: 100\n  groups:\n"
@@ -179,19 +179,71 @@ class ConfigTests(TestCase):
             encoding="utf-8",
         )
         with (
-            self.assertLogs("harness.agents.configured", level="WARNING") as logs,
+            self.assertRaises(ConfigError) as caught,
             open_agent(
                 self.global_file,
                 self.agent_file,
                 adapters={"demo": lambda **kwargs: RecordingModel(responses=[])},
             ),
         ):
+            self.fail("Agent opened with an unregistered history tool")
+        error = str(caught.exception)
+        self.assertIn(str(self.agent_file), error)
+        self.assertIn("tool_history.groups.old.tools", error)
+        self.assertIn("retired_tool", error)
+        self.assertNotIn("current_time", error)
+
+    def test_injected_tool_names_are_valid_for_history_and_reserved_for_binding(self):
+        settings = """
+            model: main
+            subagents: [editor]
+            skills: {paths: [skills]}
+            clarification: true
+            task_notes: true
+        """
+        (self.agent_file.parent / "skills").mkdir()
+        names = [
+            "delegate",
+            "load_skill",
+            "read_skill_resource",
+            "ask_clarification",
+            "read_task_notes",
+            "update_task_notes",
+        ]
+        history = (
+            "tool_history:\n  trigger_tokens: 10\n  groups:\n"
+            f"    injected: {{tools: [{', '.join(names)}], action: omit}}\n"
+        )
+        self.write("roles/writer.yaml", dedent(settings) + history)
+        kwargs = {
+            "adapters": {"demo": lambda **_: RecordingModel(responses=[])},
+            "checkpointer": InMemorySaver(),
+        }
+        with open_agent(self.global_file, self.agent_file, **kwargs):
             pass
-        self.assertEqual(len(logs.records), 1)
-        self.assertIn(str(self.agent_file), logs.output[0])
-        self.assertIn("tool_history.groups.old.tools", logs.output[0])
-        self.assertIn("retired_tool", logs.output[0])
-        self.assertNotIn("current_time", logs.output[0])
+        self.write("roles/writer.yaml", dedent(settings) + "tools: [host_alias]\n")
+        for name in names:
+            conflicting_tool = tool(name)(heading.func)
+            with (
+                self.subTest(name=name),
+                self.assertRaisesRegex(ConfigError, f"duplicate tool name '{name}'"),
+                open_agent(
+                    self.global_file,
+                    self.agent_file,
+                    tools={"host_alias": conflicting_tool},
+                    **kwargs,
+                ),
+            ):
+                self.fail("Agent opened with a conflicting injected tool name")
+
+    def test_removed_nested_mcp_classification_is_rejected(self):
+        path = self.write(
+            "roles/legacy.yaml", "model: main\ntool_errors: {mcp_tools: [docs]}"
+        )
+        with self.assertRaisesRegex(
+            ConfigError, r"legacy.yaml: tool_errors\.mcp_tools:"
+        ):
+            load_agent_config(path)
 
     def test_loading_yaml_does_not_import_agent_runtime(self):
         result = subprocess.run(
@@ -619,48 +671,97 @@ class ConfigTests(TestCase):
         self.assertEqual(results["remote"].status, "error")
         self.assertIn("rejected", results["remote"].text)
 
-    def test_explicit_mcp_tools_take_priority_for_error_attribution(self):
+    def test_tool_alias_policy_uses_resolved_model_name(self):
         self.write(
             "roles/writer.yaml",
             """
             model: main
-            tools: [legacy, classified]
+            tools: [local, classified]
             mcp_tools: [classified]
-            tool_errors: {mcp_tools: [legacy]}
+            tool_errors: {}
+            tool_approval: {tools: [classified]}
+            call_limits: {mcp_calls: 1}
             """,
         )
 
-        @tool
         def old_lookup() -> str:
             """Look up a document locally."""
             raise TimeoutError
 
+        attempts = []
+
         @tool
         def remote_lookup() -> str:
             """Look up a document remotely."""
+            attempts.append("remote_lookup")
             raise TimeoutError
 
         model = RecordingModel(
             responses=[
-                tool_call("old_lookup", {}),
-                tool_call("remote_lookup", {}),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "old_lookup", "name": "old_lookup", "args": {}},
+                        *(
+                            {"id": f"remote-{i}", "name": "remote_lookup", "args": {}}
+                            for i in range(3)
+                        ),
+                    ],
+                ),
                 AIMessage(content="Done"),
             ]
         )
+        config = {"configurable": {"thread_id": "tool-alias"}}
         with open_agent(
             self.global_file,
             self.agent_file,
-            tools={"legacy": old_lookup, "classified": remote_lookup},
+            tools={"local": old_lookup, "classified": remote_lookup},
             adapters={"demo": lambda **_: model},
+            checkpointer=InMemorySaver(),
         ) as agent:
-            result = agent.invoke({"messages": [("user", "Find the document")]})
+            result = agent.invoke({"messages": [("user", "Find the document")]}, config)
+            pending = result["__interrupt__"]
+            self.assertEqual(
+                [item.value["name"] for item in pending], ["remote_lookup"] * 3
+            )
+            result = agent.invoke(
+                Command(
+                    resume={
+                        item.id: {"type": "reject" if i == 0 else "approve"}
+                        for i, item in enumerate(pending)
+                    }
+                ),
+                config,
+            )
 
-        sources = {
-            message.name: message.response_metadata["tool_error"]["source"]
+        outcomes = {
+            message.tool_call_id: message
             for message in result["messages"]
             if isinstance(message, ToolMessage)
         }
-        self.assertEqual(sources, {"old_lookup": "tool", "remote_lookup": "mcp"})
+        self.assertEqual(attempts, ["remote_lookup"])
+        self.assertEqual(
+            outcomes["old_lookup"].response_metadata["tool_error"]["source"], "tool"
+        )
+        remote_results = [outcomes[f"remote-{i}"] for i in range(3)]
+        (rejected,) = [
+            message for message in remote_results if "rejected" in message.text
+        ]
+        (executed,) = [
+            message
+            for message in remote_results
+            if "tool_error" in message.response_metadata
+        ]
+        (blocked,) = [
+            message
+            for message in remote_results
+            if "call_limit" in message.response_metadata
+        ]
+        self.assertEqual(rejected.status, "error")
+        self.assertEqual(executed.response_metadata["tool_error"]["source"], "mcp")
+        self.assertEqual(
+            blocked.response_metadata["call_limit"]["dimension"], "mcp_calls"
+        )
 
     def test_reports_top_level_only_settings_in_subagent_config(self):
         self.write("roles/writer.yaml", "model: main\nsubagents: [editor]")

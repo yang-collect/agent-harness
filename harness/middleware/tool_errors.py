@@ -14,7 +14,11 @@ from langgraph.prebuilt.tool_node import (
 )
 from langgraph.types import Command
 
-from harness._internal import SUBAGENT_TOOL_METADATA_KEY
+from harness._internal import (
+    SUBAGENT_TOOL_METADATA_KEY,
+    TOOL_SOURCE_METADATA_KEY,
+    TOOL_SOURCE_TOOL,
+)
 from harness.limits import CallLimitExceededError
 from harness.mcp import MCPToolError
 
@@ -37,10 +41,7 @@ _HINTS = {
 class ToolErrorMiddleware(AgentMiddleware):
     """把错误归因写入 ToolMessage 的 content 与 response_metadata。"""
 
-    def __init__(
-        self, *, mcp_tools: Iterable[str] = (), only_tools: Iterable[str] | None = None
-    ) -> None:
-        self._mcp_tools = frozenset(mcp_tools)
+    def __init__(self, *, only_tools: Iterable[str] | None = None) -> None:
         self._only_tools = None if only_tools is None else frozenset(only_tools)
 
     def wrap_tool_call(
@@ -183,10 +184,8 @@ class ToolErrorMiddleware(AgentMiddleware):
             (request.tool.metadata or {}) if request.tool is not None else {}
         )
         subagents = tool_metadata.get(SUBAGENT_TOOL_METADATA_KEY)
-        # 归因优先级:子代理派发工具 > MCP 工具 > 普通工具。
-        source = (
-            "subagent" if subagents else "mcp" if name in self._mcp_tools else "tool"
-        )
+        # 工具来源一律读取装配期写入的 metadata,不再保留按名字集合推断的回退。
+        source = tool_metadata.get(TOOL_SOURCE_METADATA_KEY, TOOL_SOURCE_TOOL)
         attribution = {"tool": name, "source": source, "kind": kind}
         # 派发类工具通过 name 参数指定目标子代理,能匹配上才单独记录。
         target = request.tool_call["args"].get("name")

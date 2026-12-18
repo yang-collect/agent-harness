@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from httpx import ASGITransport, AsyncClient
 from langchain.agents import create_agent
+from langchain.tools import tool
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
@@ -25,6 +26,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from requests import Response
 
+from harness.agents.configured import open_agent
 from harness.agents.execution import open_execution
 from harness.agents.subagents import SubagentsMiddleware, SubagentSpec
 from harness.limits import CallLimitExceededError
@@ -33,6 +35,83 @@ from tests.helpers import RecordingModel, tool_call
 
 
 class SessionTelemetryTests(IsolatedAsyncioTestCase):
+    async def test_host_mcp_tool_has_mcp_source_in_telemetry(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        global_path, writer_path, editor_path = (
+            root / name for name in ("global.yaml", "writer.yaml", "editor.yaml")
+        )
+        global_path.write_text(
+            "models: {writer: {protocol: demo, model: writer}, editor: {protocol: demo, model: editor}}\n"
+            "subagents: {editor: {description: Edit, config: editor.yaml}}\n",
+            encoding="utf-8",
+        )
+        writer_path.write_text(
+            "model: writer\nname: writer\ntools: [host_docs]\nmcp_tools: [host_docs]\n"
+            "subagents: [editor]\ncall_limits: {mcp_calls: 1}\n",
+            encoding="utf-8",
+        )
+        editor_path.write_text(
+            "model: editor\nsystem_prompt: Edit\ntools: [host_docs]\n", encoding="utf-8"
+        )
+
+        @tool
+        def lookup() -> str:
+            """Find the document."""
+            return "found"
+
+        inherited = {"owner": "fixture"}
+        lookup.metadata = inherited
+        models = {
+            "writer": RecordingModel(
+                responses=[
+                    tool_call("lookup", {}),
+                    tool_call("delegate", {"name": "editor", "task": "Edit."}),
+                    AIMessage(content="Done"),
+                ]
+            ),
+            "editor": RecordingModel(
+                responses=[
+                    tool_call("lookup", {}),
+                    AIMessage(content="Edited"),
+                ]
+            ),
+        }
+        spans = InMemorySpanExporter()
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        provider.add_span_processor(SimpleSpanProcessor(spans))
+        with open_agent(
+            global_path,
+            writer_path,
+            tools={"host_docs": lookup},
+            adapters={"demo": lambda *, model: models[model]},
+            tracer=provider.get_tracer("test"),
+        ) as agent:
+            await agent.ainvoke({"messages": [("user", "Find and edit.")]})
+
+        tool_spans = [
+            span.attributes
+            for span in spans.get_finished_spans()
+            if span.name == "harness.tool.call"
+        ]
+        self.assertEqual(
+            {
+                (
+                    attrs["langfuse.observation.metadata.agent_name"],
+                    attrs["gen_ai.tool.name"],
+                ): attrs.get("harness.tool.source")
+                for attrs in tool_spans
+            },
+            {
+                ("writer", "lookup"): "mcp",
+                ("editor", "lookup"): "tool",
+                ("writer", "delegate"): "subagent",
+            },
+        )
+        self.assertTrue(all("harness.mcp.server" not in attrs for attrs in tool_spans))
+        self.assertIs(lookup.metadata, inherited)
+        self.assertEqual(inherited, {"owner": "fixture"})
+
     async def test_cancelled_model_start_before_budget_is_excluded_from_count(self):
         started = asyncio.Event()
 

@@ -33,6 +33,11 @@ from harness._internal.http import NoRedirects
 from .registry import SkillError, SkillRegistry
 
 _SKILL_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
+# 响应、批次条目与单条 Skill 文本的大小上限,与 Nacos 客户端防护标准一致,
+# 防范异常或恶意的超大资源。
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_MAX_MARKDOWN_BYTES = 2 * 1024 * 1024
+_MAX_CHANGE_ENTRIES = 500
 _STATE = Table(
     "current_snapshot",
     MetaData(),
@@ -116,30 +121,39 @@ class CloudSkillsClient:
         published = False
         try:
             root.mkdir(parents=True, exist_ok=True)
+            # 先在短读事务中取得基准版本:快照构建的文件 IO 不占用写锁。
             with _state_engine(root / "state.sqlite3").begin() as connection:
                 connection.execute(CreateTable(_STATE, if_not_exists=True))
-                # 先取得写锁，再读取本地版本，避免并发写入使用同一基准版本。
-                connection.exec_driver_sql("BEGIN IMMEDIATE")
                 revision, previous = _snapshot(connection, root)
-                if batch.revision <= revision:
-                    return revision
-                if batch.base_revision != revision:
+            if batch.revision <= revision:
+                return revision
+            if batch.base_revision != revision:
+                raise _RevisionMismatch(
+                    f"Skill changes require base revision {batch.base_revision}, but local revision is {revision}"
+                )
+
+            # 在新目录里应用变更，让已创建的注册表继续读取原快照。
+            snapshot = Path(mkdtemp(prefix="snapshot-", dir=root))
+            if previous is not None:
+                shutil.copytree(previous, snapshot, dirs_exist_ok=True)
+            _write_changes(snapshot, batch.changes)
+            registry = SkillRegistry(snapshot)
+            # 数量不一致说明 YAML 元数据中存在重名 Skill，按名称加载会产生歧义。
+            if len(registry.list_skills()) != len(list(snapshot.iterdir())):
+                raise SkillSyncError(
+                    "Multiple cloud Skills have the same name in their YAML metadata"
+                )
+
+            # 写锁内只校验基准版本未变并提交指针;构建期间被并发推进的批次
+            # 按版本冲突处理,交由调用方按新基准重试。
+            with _state_engine(root / "state.sqlite3").begin() as connection:
+                connection.execute(CreateTable(_STATE, if_not_exists=True))
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                current, _ = _snapshot(connection, root)
+                if current != revision:
                     raise _RevisionMismatch(
-                        f"Skill changes require base revision {batch.base_revision}, but local revision is {revision}"
+                        f"Skill changes require base revision {revision}, but local revision is {current}"
                     )
-
-                # 在新目录里应用变更，让已创建的注册表继续读取原快照。
-                snapshot = Path(mkdtemp(prefix="snapshot-", dir=root))
-                if previous is not None:
-                    shutil.copytree(previous, snapshot, dirs_exist_ok=True)
-                _write_changes(snapshot, batch.changes)
-                registry = SkillRegistry(snapshot)
-                # 数量不一致说明 YAML 元数据中存在重名 Skill，按名称加载会产生歧义。
-                if len(registry.list_skills()) != len(list(snapshot.iterdir())):
-                    raise SkillSyncError(
-                        "Multiple cloud Skills have the same name in their YAML metadata"
-                    )
-
                 # 文件校验通过后，事务提交时才对其他读取者公开新版本。
                 connection.execute(
                     _STATE.insert()
@@ -196,7 +210,11 @@ class CloudSkillsClient:
             with build_opener(NoRedirects).open(
                 request, timeout=self._timeout
             ) as response:
-                data = json.load(response)
+                # 多读一个字节,用于判断响应是否超出大小上限。
+                payload = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(payload) > _MAX_RESPONSE_BYTES:
+                raise SkillSyncError("Cloud Skill changes exceed the size limit")
+            data = json.loads(payload)
             if not isinstance(data["changes"], list):
                 raise TypeError("changes must be an array")
             return SkillChanges(
@@ -243,6 +261,9 @@ def _validate_changes(batch: SkillChanges) -> None:
     ):
         raise SkillSyncError("Invalid cloud Skill revisions")
 
+    if len(batch.changes) > _MAX_CHANGE_ENTRIES:
+        raise SkillSyncError("Too many cloud Skill changes in one batch")
+
     seen = set()
     for change in batch.changes:
         skill_id = change.skill_id
@@ -253,6 +274,12 @@ def _validate_changes(batch: SkillChanges) -> None:
         if change.markdown is not None and not isinstance(change.markdown, str):
             raise SkillSyncError(
                 f"Cloud Skill {skill_id!r} requires Markdown text or null"
+            )
+        if change.markdown is not None and len(
+            change.markdown.encode("utf-8", errors="replace")
+        ) > _MAX_MARKDOWN_BYTES:
+            raise SkillSyncError(
+                f"Cloud Skill {skill_id!r} markdown exceeds the size limit"
             )
         seen.add(skill_id)
 

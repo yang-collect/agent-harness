@@ -246,15 +246,18 @@ class MCPIntegrationTests(_ConfigFiles, IsolatedAsyncioTestCase):
                 ),
                 encoding="utf-8",
             )
-            self.write_agent("mcp: {docs: [search]}\ntool_approval: {mcp: true}\n")
+            self.write_agent(
+                "mcp: {docs: [{name: search, alias: knowledge_lookup}]}\n"
+                "tool_approval: {mcp: true}\n"
+            )
             self.enterContext(
                 patch.dict(os.environ, {"HARNESS_MCP_TEST_TOKEN": "test-only"})
             )
             model = RecordingModel(
                 responses=[
-                    tool_call("docs__search", {"query": "approve"}),
+                    tool_call("knowledge_lookup", {"query": "approve"}),
                     AIMessage(content="Done"),
-                    tool_call("docs__search", {"query": "reject"}),
+                    tool_call("knowledge_lookup", {"query": "reject"}),
                     AIMessage(content="Done"),
                 ]
             )
@@ -288,7 +291,7 @@ class MCPIntegrationTests(_ConfigFiles, IsolatedAsyncioTestCase):
                     return json.loads(response.text.strip().splitlines()[-1][6:])
 
                 (pending,) = (await submit(message="Search for approve"))["pending"]
-                self.assertEqual(pending["name"], "docs__search")
+                self.assertEqual(pending["name"], "knowledge_lookup")
                 self.assertEqual(requests["tools"], [])
                 state = await submit(resume={pending["id"]: {"type": "approve"}})
                 self.assertIn(
@@ -307,6 +310,7 @@ class MCPIntegrationTests(_ConfigFiles, IsolatedAsyncioTestCase):
             ]
             self.assertEqual(span.attributes["harness.mcp.server"], "docs")
             self.assertEqual(span.attributes["harness.mcp.tool"], "search")
+            self.assertEqual(span.attributes["gen_ai.tool.name"], "knowledge_lookup")
             self.assertNotIn(
                 "test-only", "".join(str(span.attributes) for span in spans)
             )

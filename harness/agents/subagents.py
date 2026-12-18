@@ -13,7 +13,12 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 
-from harness._internal import SUBAGENT_RUN_METADATA_KEY, SUBAGENT_TOOL_METADATA_KEY
+from harness._internal import (
+    SUBAGENT_RUN_METADATA_KEY,
+    SUBAGENT_TOOL_METADATA_KEY,
+    TOOL_SOURCE_METADATA_KEY,
+    TOOL_SOURCE_SUBAGENT,
+)
 from harness._internal.prompts import append_system_prompt
 from harness.limits import CallLimitExceededError
 from harness.skills import SkillRegistry
@@ -35,6 +40,8 @@ class SubagentSpec:
 
 class SubagentsMiddleware(AgentMiddleware):
     """让父 Agent 选择并调用已配置的 Subagent。"""
+
+    tool_name = "delegate"
 
     def __init__(
         self,
@@ -131,10 +138,13 @@ class SubagentsMiddleware(AgentMiddleware):
             StructuredTool.from_function(
                 func=delegate,
                 coroutine=adelegate,
-                name="delegate",
+                name=self.tool_name,
                 description="Delegate a self-contained task to a named Subagent and get its final text.",
                 handle_tool_error=True,
-                metadata={SUBAGENT_TOOL_METADATA_KEY: tuple(agents)},
+                metadata={
+                    TOOL_SOURCE_METADATA_KEY: TOOL_SOURCE_SUBAGENT,
+                    SUBAGENT_TOOL_METADATA_KEY: tuple(agents),
+                },
             ),
         )
 

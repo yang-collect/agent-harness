@@ -178,7 +178,8 @@ class CallLimitTests(IsolatedAsyncioTestCase):
         with self.agent(
             """
             tools: [docs]
-            tool_errors: {mcp_tools: [docs]}
+            mcp_tools: [docs]
+            tool_errors: {}
             call_limits: {total_calls: 3, tool_calls: 2, mcp_calls: 1}
             """,
             {"writer": writer},

@@ -170,14 +170,11 @@ class ToolErrorTests(TestCase):
             global_path.write_text("{}", encoding="utf-8")
             agent_path = Path(directory) / "agent.yaml"
             agent_path.write_text(
-                "model: {protocol: fixture, model: chat}\n"
-                "tool_errors: {mcp_tools: [not_enabled]}\n",
+                "model: {protocol: fixture, model: chat}\nmcp_tools: [not_enabled]\n",
                 encoding="utf-8",
             )
             with (
-                self.assertRaisesRegex(
-                    ConfigError, r"tool_errors\.mcp_tools.*not_enabled"
-                ),
+                self.assertRaisesRegex(ConfigError, r"mcp_tools.*not_enabled"),
                 open_agent(global_path, agent_path, tools={"not_enabled": lookup}),
             ):
                 self.fail("The Agent accepted an inactive MCP alias")
@@ -195,7 +192,8 @@ class AsyncToolErrorTests(IsolatedAsyncioTestCase):
             agent_path.write_text(
                 "model: {protocol: fixture, model: chat}\n"
                 "tools: [docs]\n"
-                "tool_errors: {mcp_tools: [docs]}\n"
+                "mcp_tools: [docs]\n"
+                "tool_errors: {}\n"
                 "tool_output: {max_tokens_per_result: 100, max_total_tokens: 200}\n",
                 encoding="utf-8",
             )

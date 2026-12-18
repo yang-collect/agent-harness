@@ -304,7 +304,7 @@ class _ToolHistoryConfig(_Settings):
 
 
 class _ToolErrorConfig(_Settings):
-    mcp_tools: list[Name] = Field(default_factory=list)
+    """启用工具错误归因。"""
 
 
 class _ToolApprovalConfig(_Settings):
@@ -345,7 +345,7 @@ class AgentConfig(_Settings):
     tool_errors: _ToolErrorConfig | None = None
     call_limits: CallLimitsConfig | None = None
     tools: list[Name] = Field(default_factory=list)
-    mcp_tools: list[Name] | None = None
+    mcp_tools: list[Name] = Field(default_factory=list)
     mcp: dict[
         MCPToolAlias, Annotated[list[Name | MCPToolConfig], Field(min_length=1)]
     ] = Field(default_factory=dict)
