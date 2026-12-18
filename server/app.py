@@ -2,60 +2,176 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+import os
+from collections.abc import AsyncGenerator, Callable
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    aclosing,
+    asynccontextmanager,
+)
+from itertools import groupby
 from pathlib import Path
-from typing import Annotated
+from threading import Event
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import FastAPI, Request
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.memory import InMemorySaver
 from opentelemetry._logs import Logger
 from opentelemetry.trace import Tracer
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from starlette.types import Receive, Scope, Send
 
 from harness.agents.configured import aopen_agent
 from harness.community.telemetry import open_otlp_telemetry
 from harness.config import load_global_config
+from harness.documents import DocumentPipeline, PipelineError
 
 from .demo import DemoModel
+from .documents import (
+    DocumentRequests,
+    document_capabilities,
+    document_http_error,
+    document_router,
+)
 from .sessions import (
     InvalidResume,
     RunInput,
-    Session,
+    RunSubscription,
     SessionConflict,
     SessionError,
     SessionEvent,
     SessionNotFound,
+    SessionUnavailable,
     WorkspaceSessions,
 )
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_WORKSPACE_CACHE_HEADERS = {"Cache-Control": "no-cache"}
+DEFAULT_SSE_FLUSH_INTERVAL_MS = 50
+_SSE_FLUSH_BYTES = 4 * 1024
+_SSE_HEARTBEAT_SECONDS = 15
 # 将会话类异常映射为对应的 HTTP 状态码，供全局异常处理器使用。
 _SESSION_ERROR_STATUS = {
     SessionNotFound: 404,
     SessionConflict: 409,
     InvalidResume: 422,
+    SessionUnavailable: 503,
 }
 
 
-async def _sse(events: AsyncGenerator[SessionEvent]) -> AsyncIterator[str]:
-    """把 SessionEvent 序列化为 SSE 帧：event 行、data 行（JSON），以空行结尾。"""
-    async with aclosing(events):
-        async for event, data in events:
-            yield f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+class WorkspaceStaticFiles(StaticFiles):
+    def file_response(
+        self,
+        full_path: os.PathLike | str,
+        stat_result: os.stat_result,
+        scope: Scope,
+        status_code: int = 200,
+    ) -> Response:
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        response.headers.update(_WORKSPACE_CACHE_HEADERS)
+        return response
+
+
+def _frame(event: SessionEvent) -> str:
+    name, data = event
+    return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+async def _sse(events: RunSubscription, interval: float) -> AsyncGenerator[str]:
+    loop = asyncio.get_running_loop()
+    first_delta = True
+    while True:
+        heartbeat_deadline = loop.time() + _SSE_HEARTBEAT_SECONDS
+        try:
+            async with asyncio.timeout_at(heartbeat_deadline):
+                event = await events.receive()
+        except TimeoutError:
+            yield ": keep-alive\n\n"
+            continue
+        if event is None:
+            return
+
+        if event[0] != "delta" or interval == 0:
+            yield _frame(event)
+            continue
+        if first_delta:
+            first_delta = False
+            yield _frame(event)
+            continue
+
+        deadline = min(loop.time() + interval, heartbeat_deadline)
+        deltas = [event[1]]
+        text_bytes = len(event[1]["text"].encode("utf-8"))
+        control = None
+        # 每批的截止时间由首条待写增量确定。达到字节阈值或收到控制事件时提前写出。
+        try:
+            async with asyncio.timeout_at(deadline):
+                while text_bytes < _SSE_FLUSH_BYTES and loop.time() < deadline:
+                    event = await events.receive()
+                    if event is None or event[0] != "delta":
+                        control = event
+                        break
+                    deltas.append(event[1])
+                    text_bytes += len(event[1]["text"].encode("utf-8"))
+        except TimeoutError:
+            pass
+
+        frames = [
+            _frame(
+                (
+                    "delta",
+                    {
+                        "id": message_id,
+                        "text": "".join(delta["text"] for delta in group),
+                    },
+                )
+            )
+            for message_id, group in groupby(deltas, key=lambda delta: delta["id"])
+        ]
+        yield "".join(frames)
+        if control is not None:
+            yield _frame(control)
 
 
 class EventStream(StreamingResponse):
+    def __init__(self, subscription: RunSubscription, interval: float) -> None:
+        self._subscription = subscription
+        self._body = _sse(subscription, interval)
+        super().__init__(
+            self._body,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        # 客户端断开时，send 可能在迭代器恰好挂起在 yield 处时被取消，
-        # 用 aclosing 保证底层生成器最终一定会被关闭。
-        async with aclosing(self.body_iterator):
-            await super().__call__(scope, receive, send)
+        async def stream() -> None:
+            async with aclosing(self._body):
+                try:
+                    await self.stream_response(send)
+                except OSError:
+                    # ASGI 2.4 可以通过 send 报告连接断开。
+                    pass
+
+        # 同时监听断开，让等待首个事件或工具执行结果的连接也能立即解除订阅。
+        tasks = (
+            asyncio.create_task(stream()),
+            asyncio.create_task(self.listen_for_disconnect(receive)),
+        )
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            self._subscription.close()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def create_app(
@@ -64,11 +180,18 @@ def create_app(
     *,
     tracer: Tracer | None = None,
     telemetry_logger: Logger | None = None,
+    sse_flush_interval_ms: int = DEFAULT_SSE_FLUSH_INTERVAL_MS,
+    documents: DocumentPipeline | None = None,
+    document_worker: Callable[[], AbstractAsyncContextManager[Event]] | None = None,
 ) -> FastAPI:
     """以单进程方式提供工作台服务，并在启动阶段构建 Agent。"""
+    if type(sse_flush_interval_ms) is not int or sse_flush_interval_ms < 0:
+        raise ValueError("sse_flush_interval_ms must be a non-negative integer")
+    sse_flush_interval = sse_flush_interval_ms / 1_000
     selected_config = global_config or CONFIG_DIR / "demo.yaml"
     # 仅当使用内置的 demo.yaml 时才进入演示模式（/api/info 会返回 mode=demo）。
     demo = selected_config.resolve() == CONFIG_DIR / "demo.yaml"
+    document_requests = DocumentRequests()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -97,12 +220,33 @@ def create_app(
                     global_settings=global_settings,
                 )
             )
-            app.state.sessions = WorkspaceSessions(app.state.graph)
+            workers = await stack.enter_async_context(AsyncExitStack())
+            stopped = (
+                await workers.enter_async_context(document_worker())
+                if documents is not None and document_worker is not None
+                else None
+            )
+            app.state.document_worker_stopped = stopped
+            app.state.sessions = WorkspaceSessions(
+                app.state.graph, documents, document_requests=document_requests
+            )
             try:
                 yield
             finally:
-                # 先释放会话管理器，再退出 aopen_agent 上下文关闭图。
-                del app.state.sessions
+                if stopped is not None:
+                    stopped.set()
+                # 并行停止文档 worker 和后台会话，再释放 Agent 资源。
+                shutdown = asyncio.create_task(app.state.sessions.shutdown())
+                try:
+                    await workers.aclose()
+                finally:
+                    try:
+                        await shutdown
+                    finally:
+                        try:
+                            await document_requests.drain()
+                        finally:
+                            del app.state.sessions
 
     app = FastAPI(title="Harness Workspace", lifespan=lifespan)
     # 仅允许本机访问，避免服务被局域网内其它主机直接访问。
@@ -117,14 +261,19 @@ def create_app(
     def sessions() -> WorkspaceSessions:
         return app.state.sessions
 
-    async def reserve_session(session_id: UUID) -> AsyncIterator[Session]:
-        # 通过依赖注入在请求开始前独占会话，响应结束后自动释放。
-        async with sessions().reserve(session_id) as session:
-            yield session
-
     @app.get("/")
     async def index():
-        return FileResponse(STATIC_DIR / "index.html")
+        return FileResponse(STATIC_DIR / "index.html", headers=_WORKSPACE_CACHE_HEADERS)
+
+    @app.get("/documents", include_in_schema=False)
+    async def documents_page():
+        return FileResponse(
+            STATIC_DIR / "documents.html", headers=_WORKSPACE_CACHE_HEADERS
+        )
+
+    @app.get("/api/documents")
+    async def documents_info():
+        return document_capabilities(documents)
 
     @app.get("/api/info")
     async def info():
@@ -143,16 +292,14 @@ def create_app(
         return await sessions().state(session_id)
 
     @app.post("/api/sessions/{session_id}/run")
-    async def run(
-        body: RunInput, session: Annotated[Session, Depends(reserve_session)]
-    ):
-        events = await sessions().prepare_run(session, body)
-        return EventStream(
-            _sse(events),
-            media_type="text/event-stream",
-            # X-Accel-Buffering 禁用 Nginx 等反向代理的响应缓冲，保证 SSE 事件即时送达。
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+    async def run(session_id: UUID, body: RunInput):
+        try:
+            subscription = await sessions().start_run(session_id, body)
+        except (PipelineError, OperationalError, PoolTimeout) as error:
+            raise document_http_error(error) from error
+        return EventStream(subscription, sse_flush_interval)
 
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    if documents is not None:
+        app.include_router(document_router(documents, document_requests))
+    app.mount("/static", WorkspaceStaticFiles(directory=STATIC_DIR), name="static")
     return app

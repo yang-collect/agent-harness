@@ -1,17 +1,25 @@
+import asyncio
 import importlib.util
 import io
 import json
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from os import getenv
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
 
+from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import DataError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.schema import DropSchema
 
 from harness.documents import (
@@ -43,6 +51,16 @@ from harness.documents.parsing import (
 )
 from harness.documents.schema import documents, task_outputs, tasks
 from harness.documents.store import postgres_engine
+from server.app import create_app
+from server.chat_messages import ChatAttachment, chat_attachment_message
+from server.document_worker import _poll_documents, document_worker_process
+
+_CONTEXT_ENGINEERING_PDF = (
+    Path(__file__).resolve().parents[1]
+    / "examples"
+    / "别再只卷Prompt 了，真正拉开Agent差距的是Context Engineering.pdf"
+)
+
 
 def postgres_pipeline(test, *, schema=None, **kwargs):
     dsn = getenv("TEST_DOCUMENTS_DSN")
@@ -63,6 +81,44 @@ def postgres_pipeline(test, *, schema=None, **kwargs):
     pipeline = DocumentPipeline(dsn, schema=schema, **kwargs)
     test.addCleanup(pipeline.close)
     return pipeline, schema
+
+
+def document_client(test, pipeline):
+    """让测试按指定阶段驱动任务，同时运行 HTTP 应用的 lifespan。"""
+
+    @asynccontextmanager
+    async def idle_worker():
+        yield threading.Event()
+
+    return test.enterContext(
+        TestClient(
+            create_app(documents=pipeline, document_worker=idle_worker),
+            base_url="http://localhost",
+        )
+    )
+
+
+@dataclass(frozen=True)
+class LeaseWorkerFixture:
+    dsn: str
+    schema: str
+    claim_file: Path
+
+    def build_pipeline(self):
+        return LeasingPipeline(self.dsn, schema=self.schema, claim_file=self.claim_file)
+
+
+class LeasingPipeline(DocumentPipeline):
+    def __init__(self, *args, claim_file, **kwargs):
+        super().__init__(*args, clock=lambda: 100.0, **kwargs)
+        self.claim_file = claim_file
+
+    def run_once(self):
+        lease = self.worker._claim("main")
+        self.claim_file.touch()
+        if lease is not None:
+            threading.Event().wait()
+        return False
 
 
 class ExactIndex:
@@ -685,6 +741,27 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(observed[-1]["body"].split()[-1], "last")
         self.assertEqual(len(queries), 1)
 
+    def test_parser_defaults_only_use_the_canonical_registration(self):
+        first = Parser("same", "1", frozenset({"txt"}), lambda _: Parsed("first"))
+        second = Parser("same", "1", frozenset({"custom"}), lambda _: Parsed("second"))
+        pipeline, _ = postgres_pipeline(self, parsers=[first, second])
+        scope = Scope("local", "default")
+        with TestClient(
+            create_app(documents=pipeline), base_url="http://localhost"
+        ) as client:
+            capabilities = client.get("/api/documents").json()
+        self.assertNotIn("custom", capabilities["formats"])
+        self.assertNotIn("custom", capabilities["default_formats"])
+        result = pipeline.submit(
+            scope, Source("upload", b"text", "txt"), "Text", request_key="first"
+        )
+        while pipeline.run_once():
+            pass
+        self.assertEqual(
+            pipeline.read_generation(scope, result["document_id"])["markdown"].strip(),
+            "first",
+        )
+
     def test_search_queries_batch_distinct_visible_chunks(self):
         scope = Scope("local", "default")
 
@@ -750,6 +827,168 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(len(queries), expected_queries)
                 if index is not None:
                     self.assertTrue(index.closed)
+
+    def test_image_ocr_search_returns_each_asset_position(self):
+        coordinates = (0.25, 0.25, 0.75, 0.75)
+        asset = Asset(
+            "diagram",
+            b"image",
+            "image/png",
+            location=(
+                {
+                    "type": "pdf",
+                    "page": 1,
+                    "region": [0.1, 0.2, 0.5, 0.6],
+                    "asset_transform": [0.4, 0, 0, 0.4, 0.1, 0.2],
+                },
+                {"type": "pdf", "page": 2, "region": [0.2, 0.1, 0.8, 0.7]},
+            ),
+        )
+        parser = Parser(
+            "test-pdf",
+            "1",
+            frozenset({"pdf"}),
+            lambda _: Parsed("Native prose\n\n![Figure](asset://diagram)", (asset,)),
+        )
+        self.pipeline = self.make_pipeline(
+            parsers=[parser],
+            adapters=Adapters(
+                ocr=lambda _: "legacy output",
+                ocr_lines=lambda _: (OcrLine("Curation", coordinates, 0.99),),
+            ),
+        )
+        client = document_client(self, self.pipeline)
+        root = f"/api/documents/{self.scope.tenant}/{self.scope.knowledge_base}"
+        response = client.post(
+            f"{root}/upload",
+            params={
+                "title": "Figure",
+                "format": "pdf",
+                "overrides": '{"image":{"policy":"default","caption":false},"enrichment":{"summary":false}}',
+            },
+            headers={"Idempotency-Key": "figure"},
+            content=b"sample",
+        )
+        self.assertEqual(response.status_code, 202)
+        doc = response.json()["document_id"]
+        self.assertTrue(self.pipeline.run_once("main"))
+        self.assertTrue(self.pipeline.run_once("images"))
+        hits = client.get(f"{root}/search", params={"query": "Curation"}).json()["hits"]
+        self.assertEqual(len(hits), 1)
+        result = client.get(
+            f"{root}/evidence", params={"chunk_id": hits[0]["chunk_id"]}
+        ).json()
+        first, second = result["jumps"]
+        self.assertTrue(first["url"].endswith("#page=1"))
+        self.assertTrue(second["url"].endswith("#page=2"))
+        for jump in (first, second):
+            self.assertEqual(jump["locator"]["asset"], "diagram")
+            self.assertEqual(jump["locator"]["asset_region"], list(coordinates))
+        region = first["locator"]["region"]
+        for actual, expected in zip(region, (0.2, 0.3, 0.4, 0.5), strict=True):
+            self.assertAlmostEqual(actual, expected)
+        self.assertEqual(second["locator"]["region"], [0.2, 0.1, 0.8, 0.7])
+        self.assertEqual(second["locator"]["region_kind"], "asset")
+        self.assertTrue(
+            all(part["quote"] == "Curation" for part in result["chunk"]["evidence"])
+        )
+        generation = client.get(f"{root}/{doc}/generation").json()
+        self.assertEqual(client.get(generation["assets"][0]["url"]).content, b"image")
+        self.assertFalse(self.pipeline.search(self.scope, "legacy"))
+
+    def test_attachment_ocr_is_ordered_by_document_position(self):
+        scope = Scope("local", "default")
+        entered, release = threading.Event(), threading.Event()
+        markdown = "![Page 1](asset://page-1)\n\n![Page 2](asset://page-2)"
+        assets = (
+            Asset(
+                "page-1",
+                b"first",
+                "image/png",
+                "scanned_page",
+                ({"type": "pdf", "page": 1},),
+            ),
+            Asset(
+                "page-2",
+                b"second",
+                "image/png",
+                "scanned_page",
+                ({"type": "pdf", "page": 2},),
+            ),
+            Asset("z-unplaced", b"z", "image/png"),
+            Asset("a-unplaced", b"a", "image/png"),
+        )
+        observed = []
+
+        def ocr(asset):
+            if asset.key == "page-1":
+                entered.set()
+                self.assertTrue(release.wait(4))
+            return f"OCR {asset.key}"
+
+        pipeline = self.make_pipeline(
+            parsers=[
+                Parser(
+                    "fixture",
+                    "1",
+                    frozenset({"pdf"}),
+                    lambda _: Parsed(markdown, assets),
+                )
+            ],
+            adapters=Adapters(
+                ocr=ocr, summary=lambda chunks: observed.extend(chunks) or "summary"
+            ),
+        )
+        options = {"image": {"policy": "default", "caption": False}}
+        doc = pipeline.submit(
+            scope, Source("upload", b"fixture", "pdf"), "Guide", options, "guide"
+        )["document_id"]
+        self.assertTrue(pipeline.run_once("main"))
+        # a-unplaced 的任务键排在第一页之前。随后暂停第一页，等后续图片提交。
+        self.assertTrue(pipeline.run_once("images"))
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(pipeline.run_once, "images")
+            try:
+                self.assertTrue(entered.wait(3))
+                while pipeline.run_once("images"):
+                    pass
+            finally:
+                release.set()
+            self.assertTrue(first.result(timeout=5))
+        expected = ["OCR page-1", "OCR page-2", "OCR z-unplaced", "OCR a-unplaced"]
+        published = pipeline.read_generation(scope, doc)
+        generation = published["generation"]
+        self.assertEqual(
+            [
+                chunk["body"]
+                for chunk in published["chunks"]
+                if chunk["kind"] == "image_ocr"
+            ],
+            [expected[3], expected[1], expected[2], expected[0]],
+        )
+        self.assertTrue(pipeline.run_once("enrichment"))
+        pipeline.reprocess(
+            scope, doc, {"image": {"ocr": False, "caption": False}}, "reprocess"
+        )
+        self.assertTrue(pipeline.run_once("main"))
+        self.assertNotEqual(
+            pipeline.read_generation(scope, doc)["generation"], generation
+        )
+        self.assertEqual(
+            pipeline.read_generation(scope, doc, generation, include_details=False)[
+                "image_ocr"
+            ],
+            expected,
+        )
+        attachment = ChatAttachment(document_id=doc, generation=generation)
+        with patch(
+            "server.chat_messages._CHAT_ATTACHMENT_CHARS",
+            len(markdown) + 2 + len(expected[0]),
+        ):
+            message = chat_attachment_message(pipeline, None, [attachment])
+        self.assertIn(expected[0], message.text)
+        self.assertNotIn(expected[1], message.text)
+        self.assertEqual([chunk["body"] for chunk in observed], expected)
 
     def test_saved_structured_image_ocr_is_recovered_after_lease_expiry(self):
         indexed, release = threading.Event(), threading.Event()
@@ -1651,6 +1890,182 @@ class PipelineTests(unittest.TestCase):
 
 
 class FormatAndHTTPTests(unittest.TestCase):
+    def test_document_worker_retries_transient_store_errors(self):
+        class Pipeline:
+            failures = iter(
+                [
+                    OperationalError("claim", None, RuntimeError()),
+                    PoolTimeout(),
+                    RuntimeError(),
+                ]
+            )
+
+            def run_once(self):
+                raise next(self.failures)
+
+        with (
+            self.assertLogs("server.document_worker", level="WARNING") as logs,
+            self.assertRaises(RuntimeError),
+        ):
+            _poll_documents(Pipeline(), lambda _: False)
+        self.assertEqual(len(logs.records), 2)
+
+    def test_lease_can_be_reclaimed_after_worker_shutdown(self):
+        tick = 100.0
+        scope = Scope("local", "default")
+        pipeline, schema = postgres_pipeline(self, clock=lambda: tick)
+        options = {
+            "enrichment": {"summary": False},
+            "tasks": {
+                "lease_seconds": 1,
+                "max_deliveries": 2,
+                "retry_delay_seconds": [],
+            },
+        }
+        first = pipeline.submit(
+            scope,
+            Source("manual", "Published text"),
+            "Guide",
+            options,
+            "publish",
+        )
+        document = first["document_id"]
+        self.assertTrue(pipeline.run_once("main"))
+        generation = pipeline.read_generation(scope, document)["generation"]
+        retry = pipeline.reprocess(scope, document, options, "retry")
+        root = Path(self.enterContext(TemporaryDirectory()))
+        claim_file = root / "claimed"
+        config = LeaseWorkerFixture(getenv("TEST_DOCUMENTS_DSN"), schema, claim_file)
+
+        async def abandon_claim():
+            async with document_worker_process(config):
+                async with asyncio.timeout(3):
+                    while not claim_file.exists():
+                        await asyncio.sleep(0.01)
+                status = pipeline.get_status(scope, document)["task_counts"]["main"]
+                self.assertEqual(status, {"running": 1})
+
+        with patch("server.document_worker._GRACEFUL_TIMEOUT", 0.05):
+            asyncio.run(abandon_claim())
+        self.assertFalse(pipeline.run_once("main"))
+        self.assertEqual(
+            pipeline.read_generation(scope, document)["generation"], generation
+        )
+        tick += 2
+        self.assertTrue(pipeline.run_once("main"))
+        with pipeline.store.transaction(write=False) as conn:
+            task = conn.execute(
+                select(tasks.c.state, tasks.c.deliveries, tasks.c.lease_epoch).where(
+                    tasks.c.attempt_id == retry["attempt_id"],
+                    tasks.c.key == "main",
+                )
+            ).one()
+        self.assertEqual(tuple(task), ("succeeded", 2, 2))
+        self.assertEqual(
+            pipeline.read_generation(scope, document, generation)["markdown"],
+            "Published text",
+        )
+
+    def test_chat_passes_pinned_attachment_text_and_keeps_message_history(self):
+        pipeline, _ = postgres_pipeline(self)
+        scope = Scope("local", "default")
+        initial = pipeline.submit(
+            scope,
+            Source(
+                "external",
+                b"First version: 17 days.",
+                "txt",
+                connector_id="test",
+                external_id="guide",
+            ),
+            "Guide.txt",
+            request_key="original",
+        )
+        while pipeline.run_once():
+            pass
+        document_id = initial["document_id"]
+        published = pipeline.get_status(scope, document_id)["active_generation"]
+        pipeline.submit(
+            scope,
+            Source(
+                "external",
+                b"Second version: 30 days.",
+                "txt",
+                connector_id="test",
+                external_id="guide",
+            ),
+            "Guide.txt",
+            request_key="new-version",
+        )
+        while pipeline.run_once():
+            pass
+        current = pipeline.get_status(scope, document_id)["active_generation"]
+        self.assertNotEqual(current, published)
+        foreign_scope = Scope("local", "other")
+        foreign = pipeline.submit(
+            foreign_scope,
+            Source("manual", "Other scope"),
+            "Private",
+            request_key="foreign",
+        )["document_id"]
+        while pipeline.run_once():
+            pass
+        foreign_generation = pipeline.get_status(foreign_scope, foreign)[
+            "active_generation"
+        ]
+        model_inputs = []
+
+        def reply(messages):
+            model_inputs.append(messages[-1].text)
+            return AIMessage(content="Read the attachment.")
+
+        attachment = {"document_id": document_id, "generation": published}
+        with (
+            patch("server.demo.DemoModel._reply", staticmethod(reply)),
+            TestClient(
+                create_app(documents=pipeline), base_url="http://localhost"
+            ) as client,
+        ):
+            session = client.post("/api/sessions").json()["id"]
+            path = f"/api/sessions/{session}"
+            for invalid in (
+                {"document_id": document_id, "generation": "unpublished"},
+                {"document_id": foreign, "generation": foreign_generation},
+            ):
+                response = client.post(f"{path}/run", json={"attachments": [invalid]})
+                self.assertEqual(response.status_code, 404, response.text)
+            response = client.post(
+                f"{path}/run",
+                json={"message": "How many days?", "attachments": [attachment]},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            response = client.post(f"{path}/run", json={"attachments": [attachment]})
+            self.assertEqual(response.status_code, 200, response.text)
+            history = client.get(path).json()["messages"]
+        self.assertTrue(model_inputs[0].startswith("How many days?"))
+        self.assertIn("First version: 17 days.", model_inputs[0])
+        self.assertNotIn("Second version: 30 days.", model_inputs[0])
+        self.assertTrue(model_inputs[1].startswith("请概述附件的主要内容。"))
+        self.assertEqual(
+            history[0],
+            {
+                "role": "user",
+                "text": "How many days?",
+                "attachments": [{**attachment, "title": "Guide.txt"}],
+            },
+        )
+        self.assertEqual(history[2]["text"], "")
+        self.assertEqual(history[2]["attachments"], history[0]["attachments"])
+
+    def test_document_workbench_when_disabled(self):
+        client = TestClient(create_app(), base_url="http://localhost")
+        home = client.get("/").text
+        self.assertNotIn('href="/documents"', home)
+        self.assertNotIn('href="/docs"', home)
+        self.assertIn('id="attach-files" type="file" multiple', home)
+        self.assertIn("/static/documents.js", client.get("/documents").text)
+        self.assertEqual(client.get("/api/documents").json(), {"enabled": False})
+
     def test_hybrid_pdf_page_routes_at_coverage_and_text_thresholds(self):
         self.assertFalse(_pdf_needs_ocr("", 0.099))
         self.assertTrue(_pdf_needs_ocr("", 0.10))
@@ -1838,6 +2253,235 @@ class FormatAndHTTPTests(unittest.TestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("pymupdf"), "documents extra is missing"
     )
+    def test_context_engineering_pdf_preserves_tables_and_figure_evidence(self):
+        source = _CONTEXT_ENGINEERING_PDF
+        if not source.is_file():
+            self.skipTest("Context Engineering PDF sample is missing")
+        pipeline, _ = postgres_pipeline(self)
+        client = document_client(self, pipeline)
+        root = "/api/documents/local/context-engineering"
+        result = client.post(
+            f"{root}/upload",
+            params={
+                "title": "Context Engineering",
+                "format": "pdf",
+                "overrides": '{"image":{"enabled":false},"enrichment":{"summary":false}}',
+            },
+            headers={"Idempotency-Key": "native-layout"},
+            content=source.read_bytes(),
+        )
+        self.assertEqual(result.status_code, 202, result.text)
+        self.assertTrue(pipeline.run_once("main"))
+        document_url = f"{root}/{result.json()['document_id']}"
+        status = client.get(document_url).json()
+        self.assertEqual(status["status"], "completed")
+        self.assertTrue(status["searchable"])
+        generation = client.get(f"{document_url}/generation").json()
+        self.assertEqual(
+            generation["metadata"]["parser"], {"name": "pdf", "version": "2"}
+        )
+        data = source.read_bytes()
+        snapshot = Snapshot(1, "upload", "pdf", data)
+        hybrid = document_ocr.paddleocr_hybrid_parser("http://localhost/parse")
+        with patch("harness.documents.ocr._post") as request:
+            parsed = hybrid.read(snapshot)
+            request.assert_not_called()
+        self.assertEqual(parsed.markdown, generation["markdown"])
+        self.assertEqual(len(parsed.assets), 8)
+        pages_by_table = {}
+        for block in parsed.source_blocks:
+            if "table" in block.locator:
+                pages_by_table.setdefault(block.locator["table"], set()).add(
+                    block.locator["page"]
+                )
+        self.assertEqual(
+            [number for number, pages in pages_by_table.items() if len(pages) > 1],
+            [3, 5, 9, 10, 24],
+        )
+        hits = client.get(
+            f"{root}/search", params={"query": "class ContextWindow", "k": 30}
+        ).json()
+        self.assertTrue(
+            any(
+                "ContextWindow" in item["body"]
+                and any(part["locator"]["page"] == 22 for part in item["evidence"])
+                for item in hits["chunks"]
+            )
+        )
+        locators = [
+            evidence["locator"]
+            for chunk in generation["chunks"]
+            for evidence in chunk["evidence"]
+        ]
+        self.assertEqual({loc["page"] for loc in locators}, set(range(1, 30)))
+        self.assertEqual(
+            {loc["table"] for loc in locators if "table" in loc}, set(range(1, 25))
+        )
+        self.assertEqual(len(generation["assets"]), 8)
+        self.assertEqual({asset["kind"] for asset in generation["assets"]}, {"image"})
+        rows = (
+            ("| 中间位置 | ≈35%～45% | “中间困境”，低召回 |", 7, 6, 3, "中间困境"),
+            (
+                "| 外接硬盘 / 云存储 | 向量数据库 / 文件系统 / API / 工具 |",
+                5,
+                3,
+                5,
+                "外接硬盘",
+            ),
+            (
+                "| 复杂研究报告生成 | 必须 | 多路信息融合，需要 Sub-Agent 架构 |",
+                27,
+                24,
+                6,
+                "复杂研究报告生成",
+            ),
+        )
+        markdown = generation["markdown"]
+        self.assertIn(
+            "| Prompt Engineering | 2020—2022 | 如何写好输入，让 LLM 输出更好 |",
+            markdown,
+        )
+        self.assertIn(
+            "| ⑦ Structured Output | 模型回复格式的定义，例如 JSON 对象 |", markdown
+        )
+        self.assertEqual(
+            markdown.count("| 记忆类型 | 认知科学含义 | 存储什么 | 工程实现 |"), 1
+        )
+        for line, page, table, row, query in rows:
+            with self.subTest(table=table, row=row):
+                self.assertIn(line, markdown)
+                found = client.get(f"{root}/search", params={"query": query, "k": 30})
+                self.assertEqual(found.status_code, 200, found.text)
+                for chunk in found.json()["chunks"]:
+                    if line not in chunk["body"]:
+                        continue
+                    evidence = client.get(
+                        f"{root}/evidence", params={"chunk_id": chunk["id"]}
+                    )
+                    self.assertTrue(
+                        any(
+                            jump["url"].endswith(f"#page={page}")
+                            and jump["locator"].get("table") == table
+                            and jump["locator"].get("row") == row
+                            and len(jump["locator"]["region"]) == 4
+                            for jump in evidence.json()["jumps"]
+                        )
+                    )
+                    break
+                else:
+                    self.fail(f"Missing searchable table row {table}/{row}")
+        captions = {}
+        for chunk in generation["chunks"]:
+            for evidence in chunk["evidence"]:
+                quote, loc = evidence["quote"], evidence["locator"]
+                if quote.startswith(("图 1　", "图 2　", "图 3　", "图 4　")):
+                    captions[loc["page"]] = loc["asset"]
+        self.assertEqual(set(captions), {4, 6, 7, 11})
+        for page, key in captions.items():
+            asset = next(asset for asset in generation["assets"] if asset["key"] == key)
+            self.assertEqual(asset["locations"][0]["page"], page)
+            response = client.get(asset["url"])
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual("figure-" + sha256(response.content).hexdigest(), key)
+
+    @unittest.skipUnless(getenv("TEST_PADDLEOCR_URL"), "PaddleOCR service is missing")
+    def test_live_hybrid_pdf_preserves_scan_table_and_indexes_figure_labels(self):
+        from deploy.documents.ocr.smoke import scanned_report
+
+        if not _CONTEXT_ENGINEERING_PDF.is_file():
+            self.skipTest("Context Engineering PDF sample is missing")
+        endpoint = getenv("TEST_PADDLEOCR_URL").rstrip("/")
+        pipeline, _ = postgres_pipeline(
+            self,
+            parsers=[document_ocr.paddleocr_hybrid_parser(f"{endpoint}/parse")],
+            adapters=Adapters(
+                ocr_lines=document_ocr.paddleocr_image_ocr(f"{endpoint}/recognize")
+            ),
+        )
+        client = document_client(self, pipeline)
+        root = "/api/documents/local/hybrid-ocr"
+        scope = Scope("local", "hybrid-ocr")
+        options = {
+            "parser_rules": [{"format": "pdf", "parser": "pdf-hybrid", "version": "1"}],
+            "image": {"enabled": False},
+            "enrichment": {"summary": False},
+        }
+
+        def upload(content, key, overrides):
+            response = client.post(
+                f"{root}/upload",
+                params={
+                    "title": "",
+                    "format": "pdf",
+                    "overrides": json.dumps(overrides),
+                },
+                headers={"Idempotency-Key": key},
+                content=content,
+            )
+            self.assertEqual(response.status_code, 202, response.text)
+            return response.json()["document_id"]
+
+        scan = upload(scanned_report(), "scan", options)
+        self.assertTrue(pipeline.run_once("main"))
+        self.assertTrue(pipeline.get_status(scope, scan)["searchable"])
+        rows = pipeline.read_generation(scope, scan)["markdown"].splitlines()
+        self.assertIn("| Material | North | South |", rows)
+        self.assertIn("| Copper | 350 | 410 |", rows)
+        response = client.get(f"{root}/search", params={"query": "Copper"}).json()
+        jumps = client.get(
+            f"{root}/evidence", params={"chunk_id": response["hits"][0]["chunk_id"]}
+        ).json()["jumps"]
+        self.assertTrue(
+            any(
+                jump["url"].endswith("#page=1")
+                and jump["locator"].get("row") == 3
+                and jump["locator"].get("region_kind") == "table"
+                for jump in jumps
+            )
+        )
+
+        pdf = upload(
+            _CONTEXT_ENGINEERING_PDF.read_bytes(),
+            "context-engineering",
+            options | {"image": {"policy": "default", "caption": False}},
+        )
+        while pipeline.run_once():
+            pass
+        status = pipeline.get_status(scope, pdf)
+        self.assertEqual(status["status"], "completed", status)
+        self.assertFalse(status["task_errors"], status)
+        for phrase, expected_page in (
+            ("Curation", 4),
+            ("20 Total Retrieved Documents", 6),
+            ("Just right", 11),
+        ):
+            with self.subTest(phrase=phrase):
+                hits = client.get(
+                    f"{root}/search", params={"query": phrase, "k": 100}
+                ).json()
+                for hit in hits["chunks"]:
+                    if hit["kind"] != "image_ocr":
+                        continue
+                    proof = client.get(
+                        f"{root}/evidence", params={"chunk_id": hit["id"]}
+                    ).json()
+                    if any(
+                        part["quote"] == phrase
+                        and part["locator"].get("page") == expected_page
+                        and part["locator"].get("asset_region")
+                        and part["locator"].get("region_kind") == "ocr_line"
+                        for part in proof["chunk"]["evidence"]
+                    ):
+                        self.assertIn(phrase, hit["body"])
+                        break
+                else:
+                    self.fail(
+                        f"Missing figure label {phrase!r} on page {expected_page}"
+                    )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pymupdf"), "documents extra is missing"
+    )
     def test_pdf_preserves_native_text_over_full_page_image(self):
         import pymupdf
 
@@ -1871,6 +2515,36 @@ class FormatAndHTTPTests(unittest.TestCase):
                 for locator in proof["locations"]
             )
         )
+
+    def test_upload_accepts_explicit_nondefault_parser(self):
+        parser = Parser(
+            "special",
+            "1",
+            frozenset({"custom"}),
+            lambda _: Parsed("Custom document"),
+            default=False,
+        )
+        pipeline, _ = postgres_pipeline(self, parsers=[parser])
+        client = document_client(self, pipeline)
+        path = "/api/documents/local/handbook/upload"
+        body = {
+            "params": {"title": "Custom", "format": "custom"},
+            "content": b"custom source",
+        }
+        unsupported = client.post(path, headers={"Idempotency-Key": "default"}, **body)
+        self.assertEqual(unsupported.status_code, 415)
+        body["params"]["overrides"] = (
+            '{"parser_rules":[{"format":"custom","parser":"special"}]}'
+        )
+        selected = client.post(path, headers={"Idempotency-Key": "selected"}, **body)
+        self.assertEqual(selected.status_code, 202, selected.text)
+        self.assertTrue(pipeline.run_once("main"))
+        scope = Scope("local", "handbook")
+        generation = pipeline.read_generation(scope, selected.json()["document_id"])
+        self.assertEqual(
+            generation["metadata"]["parser"], {"name": "special", "version": "1"}
+        )
+        self.assertEqual(generation["markdown"], "Custom document")
 
     @unittest.skipUnless(
         importlib.util.find_spec("pymupdf"), "documents extra is missing"
@@ -1923,3 +2597,84 @@ class FormatAndHTTPTests(unittest.TestCase):
                 self.assertTrue(
                     any(block.locator["type"] == fmt for block in parsed.source_blocks)
                 )
+
+    def test_http_pipeline_search_and_historical_original(self):
+        pipeline, _ = postgres_pipeline(
+            self, adapters=Adapters(summary=lambda _: "摘要")
+        )
+        client = document_client(self, pipeline)
+        path = "/api/documents/local/handbook%3Fcurrent%23zh"
+        capabilities = client.get("/api/documents").json()
+        self.assertTrue(capabilities["enabled"])
+        self.assertEqual(capabilities["max_source_bytes"], pipeline.max_source_bytes)
+        self.assertIn({"name": "pdf", "version": "2"}, capabilities["formats"]["pdf"])
+        self.assertIn("pdf", capabilities["default_formats"])
+        response = client.post(
+            path,
+            json={
+                "kind": "manual",
+                "title": "政策",
+                "body": "退款期限为七天。",
+                "request_key": "1",
+            },
+        )
+        self.assertEqual(response.status_code, 202, response.text)
+        pending = response.json()
+        document = pending["document_id"]
+        self.assertEqual(client.get(f"{path}/{document}").json()["title"], "政策")
+        self.assertEqual(
+            client.get(path).json(),
+            {
+                "items": [
+                    {
+                        "document_id": document,
+                        "title": "政策",
+                        "status": "pending",
+                        "stage": "submission",
+                    }
+                ],
+                "has_more": False,
+            },
+        )
+        self.assertEqual(
+            client.get("/api/documents/other/handbook%3Fcurrent%23zh").json(),
+            {"items": [], "has_more": False},
+        )
+        self.assertEqual(
+            client.get(path, params={"limit": 1, "offset": 1}).json(),
+            {"items": [], "has_more": False},
+        )
+        while pipeline.run_once():
+            pass
+        self.assertEqual(client.get(path).json()["items"][0]["status"], "completed")
+        version = f"{path}/{document}/generation"
+        full = client.get(version).json()
+        preview = client.get(version, params={"include_details": "false"}).json()
+        self.assertEqual(preview["markdown"], full["markdown"])
+        self.assertEqual(preview["image_ocr"], [])
+        self.assertIn("chunks", full)
+        self.assertIn("outputs", full)
+        self.assertNotIn("chunks", preview)
+        self.assertNotIn("outputs", preview)
+        response = client.get(f"{path}/search", params={"query": "退款"})
+        self.assertEqual(response.status_code, 200, response.text)
+        hit = response.json()["hits"][0]["chunk_id"]
+        self.assertEqual(client.get(f"{path}/{document}").json()["status"], "completed")
+        self.assertEqual(
+            client.post(
+                f"{path}/{document}/reprocess", json={"request_key": "2"}
+            ).status_code,
+            202,
+        )
+        while pipeline.run_once():
+            pass
+        evidence = client.get(f"{path}/evidence", params={"chunk_id": hit}).json()
+        self.assertEqual(evidence["chunk"]["body"], "退款期限为七天。")
+        original = client.get(evidence["original"]["url"])
+        self.assertEqual(original.text, "退款期限为七天。")
+        self.assertEqual(
+            client.get(
+                f"/api/documents/other/handbook%3Fcurrent%23zh/{document}"
+            ).status_code,
+            404,
+        )
