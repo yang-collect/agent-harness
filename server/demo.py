@@ -15,6 +15,8 @@ from langchain_core.messages import (
 )
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
+from .chat_messages import read_user_message, user_message_title
+
 
 class DemoModel(BaseChatModel):
     """以固定规则应答的演示模型，不依赖任何外部服务。"""
@@ -75,6 +77,11 @@ class DemoModel(BaseChatModel):
                         content=f"我会以「{last.text}」为学习主题。\n\n1. 先明确目标，列出三个基础概念。\n2. 每天安排 30 分钟学习和一个小练习。\n3. 周末独立完成一个小项目，记录遇到的问题。"
                     )
 
+        if isinstance(last, HumanMessage) and read_user_message(last)[1]:
+            return AIMessage(
+                content="附件问答需要配置聊天模型。请用 sh start.sh 启动 Agent 工作台。"
+            )
+
         message = last.text.strip()
         # 依据用户文本的固定模式，解析出四类工具调用之一；
         # 无法识别任何模式时直接返回兜底说明文本。
@@ -94,9 +101,10 @@ class DemoModel(BaseChatModel):
         elif "上一条" in message:
             previous = next(
                 (
-                    item.text
+                    user_message_title(item)
                     for item in reversed(messages[:-1])
                     if isinstance(item, HumanMessage)
+                    and item.additional_kwargs.get("lc_source") != "summarization"
                 ),
                 None,
             )

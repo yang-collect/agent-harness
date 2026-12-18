@@ -3,11 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Harness · Agent 工作台</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/app.js" type="module"></script>
+  <meta name="description" content="和 Harness 对话，上传文档并围绕内容提问。">
+  <title>Harness · 对话</title>
+  <link rel="stylesheet" href="/static/style.css?v=3">
+  <script src="/static/app.js?v=4" type="module"></script>
 </head>
-<body>
+<body class="chat-page">
   <!--
     Interface icons from Lucide, ISC License.
     Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT).
@@ -26,10 +27,10 @@
   <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="i-brand" viewBox="0 0 24 24"><path d="m4 6 8-4 8 4-8 4-8-4Z M4 12l8 4 8-4M4 18l8 4 8-4"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
-    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></symbol>
     <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m-7 7 7-7 7 7"/></symbol>
-    <symbol id="i-link" viewBox="0 0 24 24"><path d="M7 17 17 7M7 7h10v10"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m21.44 11.05-8.93 8.93a6 6 0 0 1-8.49-8.49l8.93-8.93a4 4 0 0 1 5.66 5.66l-8.94 8.93a2 2 0 0 1-2.83-2.83l8.49-8.48"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6M8 13h8m-8 4h6"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
     <symbol id="i-calc" viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M8 6h8M16 14v4M16 10h.01M12 10h.01M8 10h.01M12 14h.01M8 14h.01M12 18h.01M8 18h.01"/></symbol>
     <symbol id="i-plan" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
@@ -37,56 +38,65 @@
   </svg>
 
   <aside class="sidebar" id="sidebar" aria-label="会话导航">
-    <div class="brand">
-      <span class="brand-mark"><svg class="icon"><use href="#i-brand"/></svg></span>
-      <span>Harness<span class="brand-sub">Agent 工作台</span></span>
+    <div class="sidebar-header">
+      <div class="brand"><svg class="icon" aria-hidden="true"><use href="#i-brand"/></svg><span>Harness</span></div>
+      <button class="icon-button" id="close-sidebar" type="button" title="收起侧栏" aria-label="收起侧栏" aria-controls="sidebar"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
     </div>
-    <button class="new-session" id="new-session" type="button"><svg class="icon"><use href="#i-plus"/></svg>新建会话</button>
+    <button class="new-session" id="new-session" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>开启新对话</button>
     <nav class="session-nav" aria-labelledby="session-label">
-      <h2 id="session-label">会话</h2>
+      <h2 id="session-label">历史对话</h2>
       <div id="sessions"></div>
     </nav>
-    <a class="api-link" href="/docs" target="_blank" rel="noopener">API 文档<svg class="icon"><use href="#i-link"/></svg></a>
   </aside>
 
   <header class="topbar">
     <div class="topbar-title">
-      <button class="icon-button panel-toggle" data-panel="sidebar" type="button" title="会话导航" aria-label="会话导航" aria-controls="sidebar" aria-expanded="false"><svg class="icon"><use href="#i-menu"/></svg></button>
-      <span class="breadcrumb">对话</span><span class="separator" aria-hidden="true">/</span><strong id="session-title">新会话</strong>
+      <button class="icon-button" id="open-sidebar" type="button" title="展开侧栏" aria-label="展开侧栏" aria-controls="sidebar" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
+      <strong id="session-title">新对话</strong>
     </div>
     <div class="topbar-actions">
+      <span id="demo-mode" class="connection" hidden>离线演示</span>
       <span class="connection" id="connection"><span class="status-dot"></span><span id="connection-label">连接中</span></span>
-      <button class="icon-button panel-toggle" data-panel="inspector" type="button" title="运行记录" aria-label="运行记录" aria-controls="inspector" aria-expanded="false"><svg class="icon"><use href="#i-activity"/></svg></button>
+      <button class="icon-button inspector-toggle" id="toggle-inspector" type="button" title="运行记录" aria-controls="inspector" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg><span>运行记录</span></button>
     </div>
   </header>
 
-  <main class="workspace">
-    <div class="scroll-area" id="scroll-area">
-      <section class="welcome" id="welcome" aria-labelledby="welcome-title">
-        <span class="agent-mark"><svg class="icon"><use href="#i-brand"/></svg></span>
-        <h1 id="welcome-title">开始一段对话</h1>
-        <div class="prompts" aria-label="示例提问">
-          <button class="prompt" type="button" data-message="上海现在几点？"><svg class="icon"><use href="#i-clock"/></svg><span>上海现在几点？</span><svg class="icon prompt-arrow"><use href="#i-link"/></svg></button>
-          <button class="prompt" type="button" data-message="计算 (24 + 8) / 4"><svg class="icon"><use href="#i-calc"/></svg><span>计算 (24 + 8) / 4</span><svg class="icon prompt-arrow"><use href="#i-link"/></svg></button>
-          <button class="prompt" type="button" data-message="帮我制定一份学习计划"><svg class="icon"><use href="#i-plan"/></svg><span>制定一份学习计划</span><svg class="icon prompt-arrow"><use href="#i-link"/></svg></button>
-        </div>
-      </section>
-      <div class="conversation" id="conversation" role="log" aria-label="对话记录" hidden></div>
+  <main class="workspace is-empty" id="workspace">
+    <section class="welcome" id="welcome" aria-labelledby="welcome-title">
+      <h1 id="welcome-title"><svg class="icon" aria-hidden="true"><use href="#i-brand"/></svg>你好，我是 Harness</h1>
+      <p>有什么可以帮你的吗？</p>
+    </section>
+    <div class="scroll-area" id="scroll-area" hidden>
+      <div class="conversation" id="conversation" role="log" aria-label="对话记录"></div>
     </div>
     <div class="composer-area">
       <div id="notice" class="notice" role="status" hidden></div>
       <form class="composer" id="composer">
-        <textarea id="message" aria-label="消息" rows="2" maxlength="12000" placeholder="发送消息给 Agent…" required></textarea>
+        <ul id="composer-attachments" class="composer-attachments" aria-label="文档附件" hidden></ul>
+        <textarea id="message" aria-label="消息" rows="2" maxlength="12000" placeholder="发消息给 Harness"></textarea>
         <div class="composer-controls">
           <button id="retry" class="secondary-button" type="button" hidden>重试执行</button>
-          <button class="send-button icon-button" id="send" type="submit" title="发送消息" aria-label="发送消息" disabled><svg class="icon"><use href="#i-send"/></svg></button>
+          <label class="attachment-button">
+            <svg class="icon" aria-hidden="true"><use href="#i-paperclip"/></svg>添加附件
+            <input id="attach-files" type="file" multiple aria-describedby="attachment-notice">
+          </label>
+          <button class="send-button icon-button" id="send" type="submit" title="发送消息" aria-label="发送消息" disabled><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg></button>
         </div>
+        <p id="attachment-notice" class="attachment-notice" role="status" hidden></p>
       </form>
+      <div class="prompts" id="prompts" role="group" aria-label="示例提问">
+        <button class="prompt" type="button" data-message="上海现在几点？"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>查询时间</button>
+        <button class="prompt" type="button" data-message="计算 (24 + 8) / 4"><svg class="icon" aria-hidden="true"><use href="#i-calc"/></svg>试试计算</button>
+        <button class="prompt" type="button" data-message="帮我制定一份学习计划"><svg class="icon" aria-hidden="true"><use href="#i-plan"/></svg>制定学习计划</button>
+      </div>
     </div>
   </main>
 
-  <aside class="inspector" id="inspector" aria-labelledby="inspector-title">
-    <h2 id="inspector-title"><svg class="icon"><use href="#i-activity"/></svg>运行记录</h2>
+  <aside class="inspector" id="inspector" aria-labelledby="inspector-title" hidden>
+    <div class="inspector-header">
+      <h2 id="inspector-title"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>运行记录</h2>
+      <button class="icon-button close-button" id="close-inspector" type="button" aria-label="关闭运行记录">×</button>
+    </div>
     <dl class="run-facts">
       <div><dt>模式</dt><dd id="mode">—</dd></div>
       <div><dt>会话状态</dt><dd id="run-status" role="status">就绪</dd></div>
@@ -96,6 +106,6 @@
       <div id="tool-list"><p class="tools-empty">当前没有工具调用</p></div>
     </section>
   </aside>
-  <button class="scrim" type="button" aria-label="关闭侧栏" hidden></button>
+  <button class="scrim" type="button" aria-label="关闭侧栏" tabindex="-1" hidden></button>
 </body>
 </html>

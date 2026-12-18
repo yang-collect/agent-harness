@@ -1,16 +1,32 @@
 // Harness 工作台前端逻辑：会话管理、SSE 流式渲染与待办事项（审批/澄清）交互。
+import {
+  attachmentDraft, clearSentAttachments, setAttachmentControlsDisabled, switchAttachmentDraft,
+} from './composer-attachments.js?v=2';
+import { documentPreviewUrl } from './document-api.js?v=2';
+import MarkdownIt from './vendor/markdown-it-15.1.0.min.js';
+
+const markdown = new MarkdownIt({ html: false, breaks: true });
 const byId = (id) => document.getElementById(id);
 const conversation = byId('conversation');
 const composer = byId('composer');
 const message = byId('message');
 const scrollArea = byId('scroll-area');
-const panels = [...document.querySelectorAll('[data-panel]')];
+const mobile = matchMedia('(max-width: 720px)');
+const sidebar = byId('sidebar');
+const openSidebar = byId('open-sidebar');
+const closeSidebar = byId('close-sidebar');
+const inspector = byId('inspector');
+const toggleInspector = byId('toggle-inspector');
 const scrim = document.querySelector('.scrim');
 const prompts = [...document.querySelectorAll('[data-message]')];
 let sessions = [];
 let current = null;
 let busy = false;
 let refreshTimer;
+let desktopSidebarOpen = true;
+let mobileSidebarOpen = false;
+let inspectorOpen = false;
+const messageDrafts = new Map();
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -38,7 +54,8 @@ async function request(path, body) {
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
     const detail = payload?.detail;
-    throw new Error(typeof detail === 'string' ? detail : `请求失败（${response.status}）。`);
+    const problem = typeof detail === 'string' ? detail : detail?.message ?? detail?.[0]?.msg;
+    throw new Error(problem || `请求失败（${response.status}）。`);
   }
   return response;
 }
@@ -61,14 +78,21 @@ function scrollToEnd() {
   scrollArea.scrollTop = scrollArea.scrollHeight;
 }
 
+function renderWorkspace(empty) {
+  byId('workspace').classList.toggle('is-empty', empty);
+  byId('welcome').hidden = !empty;
+  byId('prompts').hidden = !empty;
+  scrollArea.hidden = empty;
+}
+
 function renderSessions() {
-  byId('session-title').textContent = current?.title || '新会话';
+  byId('session-title').textContent = current?.title || '新对话';
   byId('sessions').replaceChildren(...sessions.map((session) => {
     const button = element('button', 'session-button');
     button.type = 'button';
     button.title = session.title;
     button.setAttribute('aria-current', String(session.id === current?.id));
-    button.append(icon('chat'), element('span', '', session.title));
+    button.append(element('span', '', session.title));
     button.addEventListener('click', () => changeSession(session.id));
     return button;
   }));
@@ -80,14 +104,17 @@ function renderControls() {
   const running = busy || current?.busy;
   const waiting = Boolean(current?.pending.length);
   const retry = Boolean(current?.can_retry);
+  const draft = attachmentDraft();
   message.disabled = Boolean(running || waiting || retry);
-  message.placeholder = waiting ? '请处理上方的待办事项' : '发送消息给 Agent…';
-  byId('send').disabled = message.disabled || !message.value.trim();
+  message.placeholder = waiting ? '请处理上方的待办事项' : '发消息给 Harness';
+  byId('send').disabled = message.disabled || draft.blocked || (!message.value.trim() && !draft.attachments.length);
+  byId('send').title = draft.blocked ? '等待附件解析完成或移除失败的附件' : '发送消息';
+  setAttachmentControlsDisabled(message.disabled);
   byId('new-session').disabled = busy;
   byId('retry').hidden = !retry;
   byId('retry').disabled = Boolean(running);
   byId('run-status').textContent = running ? '执行中' : waiting ? '等待输入' : retry ? '等待重试' : '就绪';
-  for (const prompt of prompts) prompt.disabled = Boolean(running);
+  for (const prompt of prompts) prompt.disabled = message.disabled || Boolean(message.value.trim());
   for (const button of byId('sessions').querySelectorAll('button')) button.disabled = busy;
   const pendingForm = conversation.querySelector('.pending-form');
   if (pendingForm) {
@@ -95,13 +122,35 @@ function renderControls() {
   }
 }
 
-function appendMessage(role, text) {
+function appendMessage(role, text, attachments = []) {
   const article = element('article', 'message');
   article.dataset.role = role;
   const label = element('div', 'message-meta', { user: '你', answer: '你的补充', assistant: 'Harness' }[role]);
-  if (role === 'assistant') label.prepend(icon('brand'));
-  const content = element('div', 'message-text', text);
-  article.append(label, content);
+  const content = element('div', 'message-text');
+  if (role === 'assistant') {
+    label.prepend(icon('brand'));
+    content.classList.add('message-markdown');
+    content.innerHTML = markdown.render(text ?? '');
+  } else {
+    content.textContent = text ?? '';
+  }
+  article.append(label);
+  if (attachments.length) {
+    const files = element('ul', 'message-attachments');
+    files.setAttribute('aria-label', '文档附件');
+    for (const attachment of attachments) {
+      const item = element('li');
+      const link = element('a', '', attachment.title);
+      link.prepend(icon('file'));
+      link.href = documentPreviewUrl(attachment);
+      link.target = '_blank';
+      link.rel = 'noopener';
+      item.append(link);
+      files.append(item);
+    }
+    article.append(files);
+  }
+  if (text || !attachments.length) article.append(content);
   conversation.append(article);
   return content;
 }
@@ -212,11 +261,10 @@ function applyState(state) {
 
   conversation.replaceChildren();
   for (const item of state.messages) {
-    if (item.role !== 'tool') appendMessage(item.role, item.text);
+    if (item.role !== 'tool') appendMessage(item.role, item.text, item.attachments);
   }
   if (state.pending.length) renderPending(state.pending);
-  conversation.hidden = !conversation.childElementCount;
-  byId('welcome').hidden = !conversation.hidden;
+  renderWorkspace(!conversation.childElementCount);
   renderSessions();
   renderTools(state);
   renderControls();
@@ -237,14 +285,20 @@ function applyState(state) {
 
 async function changeSession(id) {
   if (busy) return;
-  setPanel();
+  closeOverlay();
   busy = true;
   renderControls();
   notice();
   try {
     // id 为空时创建新会话，否则加载已有会话的完整状态。
     const session = id ? { id } : await api('/sessions', {});
-    applyState(await api(`/sessions/${session.id}`));
+    const state = await api(`/sessions/${session.id}`);
+    if (current?.id !== state.id) {
+      messageDrafts.set(current?.id, message.value);
+      message.value = messageDrafts.get(state.id) || '';
+      switchAttachmentDraft(state.id);
+    }
+    applyState(state);
     setConnection(true);
   } catch (error) {
     notice(error.message);
@@ -266,8 +320,10 @@ async function readEvents(response, onEvent) {
       buffer += value;
       let boundary;
       while ((boundary = buffer.indexOf('\n\n')) !== -1) {
-        const [event, data] = buffer.slice(0, boundary).split('\n');
+        const frame = buffer.slice(0, boundary);
         buffer = buffer.slice(boundary + 2);
+        if (frame.startsWith(':')) continue;
+        const [event, data] = frame.split('\n');
         onEvent(event.slice(7), JSON.parse(data.slice(6)));
       }
     }
@@ -277,50 +333,68 @@ async function readEvents(response, onEvent) {
   }
 }
 
-async function run(body) {
+async function run(body, attachments = []) {
   if (busy || current?.busy) return;
   busy = true;
   notice();
   renderControls();
   let id = current?.id;
   let gotState = false;
+  let streamError;
   try {
     if (!id) {
       // 首次发送时先创建会话并加载其初始状态。
       ({ id } = await api('/sessions', {}));
-      applyState(await api(`/sessions/${id}`));
+      const state = await api(`/sessions/${id}`);
+      switchAttachmentDraft(id, true);
+      applyState(state);
     }
     const response = await request(`/sessions/${id}/run`, body);
     conversation.querySelector('.pending-form')?.remove();
-    if (body.message) {
-      appendMessage('user', body.message);
+    if (body.message || body.attachments?.length) {
+      appendMessage('user', body.message || '', attachments);
       message.value = '';
+      clearSentAttachments();
     }
-    conversation.hidden = false;
-    byId('welcome').hidden = true;
+    renderWorkspace(false);
     scrollToEnd();
     const drafts = new Map();
     await readEvents(response, (event, data) => {
       if (event === 'delta') {
-        // 仅当用户停留在接近底部（64px 内）时才自动滚动，避免打断手动翻阅历史。
+        if (!drafts.has(data.id)) {
+          drafts.set(data.id, { content: null, text: '', scheduled: false });
+        }
+        const draft = drafts.get(data.id);
+        draft.text += data.text;
+        if (draft.scheduled) return;
         const following = scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 64;
-        // 同一条 AI 消息的增量按 id 聚合到同一个 DOM 节点，避免产生碎片元素。
-        if (!drafts.has(data.id)) drafts.set(data.id, appendMessage('assistant', ''));
-        drafts.get(data.id).append(data.text);
-        if (following) scrollToEnd();
+        draft.content ??= appendMessage('assistant', '');
+        draft.scheduled = true;
+        // SSE 可能在 Markdown 标记中间分片，每帧用累计的原文更新一次。
+        requestAnimationFrame(() => {
+          draft.scheduled = false;
+          if (!draft.content.isConnected) return;
+          draft.content.innerHTML = markdown.render(draft.text);
+          if (following) scrollToEnd();
+        });
       } else if (event === 'state') {
         gotState = true;
         applyState(data);
-      } else if (event === 'error') notice(data.message);
+      } else if (event === 'error') {
+        streamError = data.message;
+        notice(data.message);
+      }
     });
     // 流意外断开且未收到 state 事件时抛错，由下面的 catch 分支重新拉取会话状态。
-    if (!gotState) throw new Error('事件流已断开，正在读取会话状态。');
+    if (!gotState) throw new Error(streamError || '事件流已断开，正在读取会话状态。');
     setConnection(true);
   } catch (error) {
     notice(error.message);
     if (id) {
       try {
-        applyState(await api(`/sessions/${id}`));
+        const state = await api(`/sessions/${id}`);
+        if (!current) switchAttachmentDraft(id, true);
+        applyState(state);
       } catch {
         setConnection(false);
       }
@@ -331,33 +405,73 @@ async function run(body) {
   }
 }
 
-function setPanel(name) {
-  // 同一时间只打开一个面板；name 与当前已打开面板相同则视为关闭操作。
-  let opened = false;
-  for (const button of panels) {
-    const panel = byId(button.dataset.panel);
-    const open = button.dataset.panel === name && !panel.classList.contains('is-open');
-    panel.classList.toggle('is-open', open);
-    button.setAttribute('aria-expanded', String(open));
-    if (open) opened = true;
-  }
-  scrim.hidden = !opened;
+function renderPanels() {
+  const sidebarOpen = mobile.matches ? mobileSidebarOpen : desktopSidebarOpen;
+  const overlayOpen = inspectorOpen || (mobile.matches && sidebarOpen);
+  sidebar.hidden = !sidebarOpen;
+  sidebar.inert = inspectorOpen;
+  openSidebar.hidden = sidebarOpen;
+  openSidebar.setAttribute('aria-expanded', String(sidebarOpen));
+  inspector.hidden = !inspectorOpen;
+  toggleInspector.setAttribute('aria-expanded', String(inspectorOpen));
+  byId('workspace').inert = overlayOpen;
+  toggleInspector.closest('header').inert = overlayOpen;
+  scrim.hidden = !overlayOpen;
 }
 
-for (const button of panels) button.addEventListener('click', () => setPanel(button.dataset.panel));
-scrim.addEventListener('click', () => setPanel());
-document.addEventListener('keydown', (event) => { if (event.key === 'Escape') setPanel(); });
-window.addEventListener('resize', () => {
-  // 窗口在桌面/移动布局间切换时，触发按钮已不可见的面板会失去出入口，直接关闭。
-  if (panels.some((button) => button.getAttribute('aria-expanded') === 'true' && !button.getClientRects().length)) setPanel();
-});
+function closeOverlay() {
+  const trigger = inspectorOpen ? toggleInspector : mobileSidebarOpen ? openSidebar : null;
+  inspectorOpen = false;
+  mobileSidebarOpen = false;
+  renderPanels();
+  trigger?.focus();
+}
 
-byId('new-session').addEventListener('click', () => {
-  message.value = '';
-  changeSession();
+openSidebar.addEventListener('click', () => {
+  if (mobile.matches) mobileSidebarOpen = true;
+  else desktopSidebarOpen = true;
+  inspectorOpen = false;
+  renderPanels();
+  closeSidebar.focus();
 });
+closeSidebar.addEventListener('click', () => {
+  if (mobile.matches) mobileSidebarOpen = false;
+  else desktopSidebarOpen = false;
+  renderPanels();
+  openSidebar.focus();
+});
+toggleInspector.addEventListener('click', () => {
+  inspectorOpen = true;
+  mobileSidebarOpen = false;
+  renderPanels();
+  byId('close-inspector').focus();
+});
+byId('close-inspector').addEventListener('click', closeOverlay);
+scrim.addEventListener('click', closeOverlay);
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !event.isComposing) closeOverlay();
+});
+mobile.addEventListener('change', closeOverlay);
+renderPanels();
+
+byId('new-session').addEventListener('click', () => changeSession());
 byId('retry').addEventListener('click', () => run({ retry: true }));
-for (const prompt of prompts) prompt.addEventListener('click', () => run({ message: prompt.dataset.message }));
+function sendMessage(text) {
+  const draft = attachmentDraft();
+  if (message.disabled || draft.blocked || (!text && !draft.attachments.length)) return;
+  const body = text ? { message: text } : {};
+  if (draft.attachments.length) {
+    body.attachments = draft.attachments.map(({ document_id, generation }) => ({ document_id, generation }));
+  }
+  void run(body, draft.attachments);
+}
+
+for (const prompt of prompts) prompt.addEventListener('click', () => {
+  message.value = prompt.dataset.message;
+  renderControls();
+  message.focus();
+});
+byId('composer-attachments').addEventListener('attachmentschange', renderControls);
 message.addEventListener('input', renderControls);
 message.addEventListener('keydown', (event) => {
   // Enter 直接发送、Shift+Enter 换行；isComposing 与 keyCode 229 排除输入法组合中的回车。
@@ -368,13 +482,15 @@ message.addEventListener('keydown', (event) => {
 });
 composer.addEventListener('submit', (event) => {
   event.preventDefault();
-  if (message.value.trim()) run({ message: message.value.trim() });
+  sendMessage(message.value.trim());
 });
 
 // 页面初始化：并行拉取运行模式与会话列表，恢复上次使用的会话。
 try {
   const [info, history] = await Promise.all([api('/info'), api('/sessions')]);
-  byId('mode').textContent = info.mode === 'demo' ? '离线演示' : '已配置模型';
+  const demo = info.mode === 'demo';
+  byId('demo-mode').hidden = !demo;
+  byId('mode').textContent = demo ? '离线演示' : '已配置模型';
   sessions = history;
   let saved;
   // 读取上次记录的会话 ID，localStorage 不可用时忽略。

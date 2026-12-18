@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Harness · 文档解析</title>
+  <link rel="stylesheet" href="/static/style.css?v=2">
+  <script src="/static/documents.js?v=2" type="module"></script>
+</head>
+<body class="documents-page">
+  <header class="documents-header">
+    <a href="/">Harness · Agent 工作台</a>
+  </header>
+  <main class="documents-main">
+    <h1>文档解析</h1>
+    <p id="documents-notice" class="notice" role="status">正在连接文档服务…</p>
+    <div id="documents-workspace" hidden>
+      <form class="documents-scope" id="documents-scope" method="get" action="/documents">
+        <label>租户 <input name="tenant" value="local" required></label>
+        <label>知识库 <input name="knowledge_base" value="default" required></label>
+        <button class="secondary-button">切换</button>
+      </form>
+      <div class="documents-layout">
+        <div class="documents-sidebar">
+          <section class="documents-card" aria-labelledby="upload-title">
+            <h2 id="upload-title">上传文件</h2>
+            <form id="document-upload" class="document-upload">
+              <label>选择文件 <input id="document-file" type="file" required></label>
+              <label>文件格式 <select id="document-format" required></select></label>
+              <label>解析器 <select id="document-parser"></select></label>
+              <p class="documents-muted" id="document-upload-limit"></p>
+              <button class="primary-button" id="document-submit">开始解析</button>
+            </form>
+          </section>
+          <section class="documents-card" aria-labelledby="files-title">
+            <div class="documents-toolbar">
+              <h2 id="files-title">文档</h2>
+              <button class="secondary-button" id="documents-refresh" type="button">刷新</button>
+            </div>
+            <div class="document-list" id="document-list"></div>
+            <div class="documents-toolbar" id="document-pages" hidden>
+              <button class="secondary-button" id="documents-prev" type="button">上一页</button>
+              <button class="secondary-button" id="documents-next" type="button">下一页</button>
+            </div>
+          </section>
+        </div>
+        <section class="documents-card document-detail" aria-labelledby="document-title">
+          <h2 id="document-title">解析结果</h2>
+          <p id="document-status" class="documents-muted" role="status">上传文件或从列表中选择文档。</p>
+          <div class="document-actions">
+            <button class="secondary-button" id="document-cancel" type="button" hidden>取消解析</button>
+            <button class="secondary-button" id="document-reprocess" type="button" hidden>按默认配置重新解析</button>
+            <a id="document-original" target="_blank" rel="noopener" hidden>打开原件</a>
+          </div>
+          <details id="document-warnings" hidden>
+            <summary>查看子任务错误</summary>
+            <ul id="document-warning-list"></ul>
+          </details>
+          <div id="document-preview" hidden>
+            <h3>Markdown</h3>
+            <pre id="document-markdown" tabindex="0"></pre>
+            <section id="document-ocr" hidden>
+              <h3>图片识别文字</h3>
+              <pre id="document-ocr-text" tabindex="0"></pre>
+            </section>
+            <div id="document-assets"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

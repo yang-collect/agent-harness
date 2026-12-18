@@ -1,9 +1,10 @@
 """运行工作台会话，并把 LangGraph 状态转换为对客户端的契约。"""
 
+import asyncio
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import aclosing, asynccontextmanager
-from dataclasses import dataclass
+from collections import deque
+from contextlib import aclosing
+from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
@@ -13,10 +14,23 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Interrupt, StateSnapshot
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from harness.documents import DocumentPipeline
+
+from .chat_messages import (
+    MAX_CHAT_ATTACHMENTS,
+    ChatAttachment,
+    chat_attachment_message,
+    read_user_message,
+    user_message_title,
+)
+from .documents import DocumentRequests
+
 LOGGER = logging.getLogger(__name__)
 
 # 流式事件的统一类型：delta 为增量文本，error 为错误信息，state 为完整会话快照。
 type SessionEvent = tuple[Literal["delta", "error", "state"], dict[str, Any]]
+_SUBSCRIPTION_CAPACITY = 256
+_SHUTDOWN_TIMEOUT_SECONDS = 30
 
 type Text = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)
@@ -36,18 +50,23 @@ class Decision(BaseModel):
 class RunInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message: Text | None = None
+    attachments: list[ChatAttachment] = Field(
+        default_factory=list, max_length=MAX_CHAT_ATTACHMENTS
+    )
     resume: Annotated[dict[str, Answer | Decision], Field(min_length=1)] | None = None
     retry: Literal[True] | None = None
 
     @model_validator(mode="after")
     def single_action(self):
-        # 三种操作互斥：一次请求只允许 message、resume、retry 之一。
-        if (
-            sum(value is not None for value in (self.message, self.resume, self.retry))
-            != 1
-        ):
-            raise ValueError("Choose one of message, resume or retry")
+        if sum((self.new_turn, self.resume is not None, self.retry is not None)) != 1:
+            raise ValueError(
+                "Choose a message with optional attachments, resume or retry"
+            )
         return self
+
+    @property
+    def new_turn(self) -> bool:
+        return self.message is not None or bool(self.attachments)
 
 
 class SessionError(Exception):
@@ -66,12 +85,53 @@ class InvalidResume(SessionError):
     pass
 
 
+class SessionUnavailable(SessionError):
+    pass
+
+
+class RunSubscription:
+    """为一次响应缓冲事件，写入操作无需等待订阅者。"""
+
+    def __init__(self) -> None:
+        self._events: deque[SessionEvent] = deque()
+        self._ready = asyncio.Event()
+        self._finished = False
+
+    def publish(self, event: SessionEvent) -> None:
+        if self._finished:
+            return
+        if len(self._events) >= _SUBSCRIPTION_CAPACITY:
+            self.close()
+            return
+        self._events.append(event)
+        self._ready.set()
+
+    def finish(self, terminal: SessionEvent | None) -> None:
+        if terminal is not None:
+            self.publish(terminal)
+        self._finished = True
+        self._ready.set()
+
+    def close(self) -> None:
+        self._events.clear()
+        self.finish(None)
+
+    async def receive(self) -> SessionEvent | None:
+        while not self._events:
+            if self._finished:
+                return None
+            self._ready.clear()
+            await self._ready.wait()
+        return self._events.popleft()
+
+
 @dataclass
 class Session:
     id: UUID
     title: str | None = None
     busy: bool = False
     turn_id: UUID | None = None
+    messages: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def config(self) -> RunnableConfig:
@@ -103,32 +163,41 @@ def _pending(item: Interrupt) -> dict[str, Any]:
     return {"id": item.id, "type": "unsupported"}
 
 
-def _public_state(session: Session, snapshot: StateSnapshot) -> dict[str, Any]:
-    # 将图状态转换为对外契约：按消息类型重映射角色，并附上待处理中断与重试标记。
-    messages = []
-    for message in snapshot.values.get("messages", []):
+def _record_messages(session: Session, values: dict[str, Any]) -> None:
+    for message in values.get("messages", ()):
+        if message.id is None:
+            continue
         match message:
-            case HumanMessage():
-                messages.append({"role": "user", "text": message.text})
+            case HumanMessage() if (
+                message.additional_kwargs.get("lc_source") != "summarization"
+            ):
+                text, attachments = read_user_message(message)
+                item = {"role": "user", "text": text}
+                if attachments:
+                    item["attachments"] = attachments
             case AIMessage() if message.text:
-                messages.append({"role": "assistant", "text": message.text})
+                item = {"role": "assistant", "text": message.text}
             case ToolMessage() if (
                 message.name == "ask_clarification" and message.status == "success"
             ):
-                messages.append({"role": "answer", "text": message.text})
+                item = {"role": "answer", "text": message.text}
             case ToolMessage():
-                messages.append(
-                    {
-                        "role": "tool",
-                        "text": message.text,
-                        "name": message.name,
-                        "status": message.status,
-                    }
-                )
+                item = {
+                    "role": "tool",
+                    "text": message.text,
+                    "name": message.name,
+                    "status": message.status,
+                }
+            case _:
+                continue
+        session.messages[message.id] = item
+
+
+def _public_state(session: Session, snapshot: StateSnapshot) -> dict[str, Any]:
     return {
         **session.summary(),
         "busy": session.busy,
-        "messages": messages,
+        "messages": list(session.messages.values()),
         "pending": [_pending(item) for item in snapshot.interrupts],
         # 还有待执行节点且当前没有挂起的中断时，允许客户端重试。
         "can_retry": bool(snapshot.next and not snapshot.interrupts),
@@ -138,9 +207,19 @@ def _public_state(session: Session, snapshot: StateSnapshot) -> dict[str, Any]:
 class WorkspaceSessions:
     """在内存中维护会话元数据，并按会话协调图的执行。"""
 
-    def __init__(self, graph: CompiledStateGraph) -> None:
+    def __init__(
+        self,
+        graph: CompiledStateGraph,
+        documents: DocumentPipeline | None = None,
+        *,
+        document_requests: DocumentRequests | None = None,
+    ) -> None:
         self._graph = graph
+        self._documents = documents
+        self._document_requests = document_requests or DocumentRequests()
         self._sessions: dict[UUID, Session] = {}
+        self._runs: set[asyncio.Task[None]] = set()
+        self._closing = False
 
     def list(self) -> list[dict[str, Any]]:
         # 会话按创建时间倒序返回，最新的排在最前。
@@ -155,32 +234,122 @@ class WorkspaceSessions:
         session = self._find(session_id)
         return _public_state(session, await self._graph.aget_state(session.config))
 
-    @asynccontextmanager
-    async def reserve(self, session_id: UUID) -> AsyncIterator[Session]:
-        # 用 busy 标记独占会话，避免同一会话并发执行多个 run。
+    async def start_run(self, session_id: UUID, body: RunInput) -> RunSubscription:
+        if self._closing:
+            raise SessionUnavailable("服务正在关闭。")
         session = self._find(session_id)
         if session.busy:
             raise SessionConflict("当前会话正在执行。")
         session.busy = True
         try:
-            yield session
+            # 在发送 HTTP 响应头前校验请求，并把占用权交给应用持有的任务。
+            snapshot = await self._graph.aget_state(session.config)
+            run_input = await _run_input(
+                body, snapshot, self._documents, self._document_requests
+            )
+            if self._closing:
+                raise SessionUnavailable("服务正在关闭。")
+            if isinstance(run_input, HumanMessage) or session.turn_id is None:
+                session.turn_id = uuid4()
+            if isinstance(run_input, HumanMessage) and session.title is None:
+                title = user_message_title(run_input)
+                session.title = " ".join(title.split())[:42]
+            graph_input = (
+                {"messages": [run_input.model_copy(update={"id": str(uuid4())})]}
+                if isinstance(run_input, HumanMessage)
+                else run_input
+            )
+            subscription = RunSubscription()
+            task = asyncio.create_task(self._run(session, graph_input, subscription))
+            self._runs.add(task)
+            task.add_done_callback(self._runs.discard)
+        except BaseException:
+            session.busy = False
+            raise
+        return subscription
+
+    async def shutdown(self) -> None:
+        self._closing = True
+        if self._runs:
+            _, pending = await asyncio.wait(
+                self._runs, timeout=_SHUTDOWN_TIMEOUT_SECONDS
+            )
+            if pending:
+                LOGGER.warning("Cancelling %d agent runs during shutdown", len(pending))
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _run(
+        self,
+        session: Session,
+        run_input: dict[str, Any] | Command | None,
+        subscription: RunSubscription,
+    ) -> None:
+        config = session.config
+        request_id = uuid4()
+        config["configurable"].update(
+            harness_turn_id=str(session.turn_id), harness_request_id=str(request_id)
+        )
+        terminal: SessionEvent | None = None
+        try:
+            try:
+                async with aclosing(
+                    self._graph.astream(
+                        run_input, config, stream_mode=["messages", "values"]
+                    )
+                ) as stream:
+                    deltas = 0
+                    async for mode, data in stream:
+                        if mode == "values":
+                            _record_messages(session, data)
+                            continue
+                        message, metadata = data
+                        if (
+                            isinstance(message, AIMessage)
+                            and metadata.get("langgraph_node") == "model"
+                            and (content := message.text)
+                        ):
+                            subscription.publish(
+                                ("delta", {"id": message.id, "text": content})
+                            )
+                            deltas += 1
+                            # 已排队的图事件可能连续返回，让 SSE 有机会取走突发增量。
+                            if deltas % (_SUBSCRIPTION_CAPACITY // 2) == 0:
+                                await asyncio.sleep(0)
+            except Exception:
+                LOGGER.exception("Agent execution failed for session %s", session.id)
+                subscription.publish(
+                    (
+                        "error",
+                        {
+                            "message": "Agent 执行失败。请检查服务端日志，或重试当前执行。"
+                        },
+                    )
+                )
+
+            try:
+                snapshot = await self._graph.aget_state(config)
+                _record_messages(session, snapshot.values)
+                state = _public_state(session, snapshot)
+                state["busy"] = False
+                terminal = "state", state
+            except Exception:
+                LOGGER.exception(
+                    "Final state unavailable for session %s (request %s)",
+                    session.id,
+                    request_id,
+                )
+                terminal = (
+                    "error",
+                    {
+                        "code": "state_unavailable",
+                        "message": "无法读取最终会话状态。请刷新会话。",
+                    },
+                )
         finally:
             session.busy = False
-
-    async def prepare_run(
-        self, session: Session, body: RunInput
-    ) -> AsyncGenerator[SessionEvent]:
-        # 在 HTTP 层开始流式返回成功响应之前完成校验，否则 200 状态码与 SSE 头已发出，
-        # 校验失败只能以 error 事件而非普通错误响应呈现。
-        snapshot = await self._graph.aget_state(session.config)
-        run_input = _run_input(body, snapshot)
-        # 只有新消息或首个回合才生成新的 turn_id，resume/retry 沿用当前回合。
-        if body.message is not None or session.turn_id is None:
-            session.turn_id = uuid4()
-        # 首条用户消息用作会话标题：压平空白后截断到 42 字符。
-        if body.message and session.title is None:
-            session.title = " ".join(body.message.split())[:42]
-        return _stream_run(self._graph, session, run_input)
+            subscription.finish(terminal)
 
     def _find(self, session_id: UUID) -> Session:
         try:
@@ -189,9 +358,12 @@ class WorkspaceSessions:
             raise SessionNotFound("会话不存在。") from None
 
 
-def _run_input(
-    body: RunInput, snapshot: StateSnapshot
-) -> dict[str, Any] | Command | None:
+async def _run_input(
+    body: RunInput,
+    snapshot: StateSnapshot,
+    documents: DocumentPipeline | None,
+    document_requests: DocumentRequests,
+) -> HumanMessage | Command | None:
     # 当前图上的挂起中断及其类型，作为 resume/retry 校验的依据。
     pending = {item.id: _pending(item)["type"] for item in snapshot.interrupts}
     if body.resume is not None:
@@ -215,37 +387,8 @@ def _run_input(
         return None
     if snapshot.next:
         raise SessionConflict("当前执行尚未完成，请先重试。")
-    return {"messages": [HumanMessage(content=body.message)]}
-
-
-async def _stream_run(
-    graph: CompiledStateGraph,
-    session: Session,
-    run_input: dict[str, Any] | Command | None,
-) -> AsyncGenerator[SessionEvent]:
-    config = session.config
-    # 注入回合 ID 与请求 ID，便于在遥测中关联同一次执行的轨迹与日志。
-    config["configurable"].update(
-        harness_turn_id=str(session.turn_id), harness_request_id=str(uuid4())
-    )
-    try:
-        async with aclosing(
-            graph.astream(run_input, config, stream_mode="messages")
-        ) as stream:
-            async for message, metadata in stream:
-                # 只转发 model 节点产生的 AI 文本增量，工具输出等不进入对话流。
-                if (
-                    isinstance(message, AIMessage)
-                    and metadata.get("langgraph_node") == "model"
-                    and message.text
-                ):
-                    yield "delta", {"id": message.id, "text": message.text}
-    except Exception:
-        LOGGER.exception("Agent execution failed for session %s", session.id)
-        yield "error", {"message": "Agent 执行失败。请检查服务端日志，或重试当前执行。"}
-
-    # 会话的 busy 标记要到响应发送完毕才释放，因此这里显式以 busy=False
-    # 推送最终快照，让客户端恢复到一致状态。
-    state = _public_state(session, await graph.aget_state(config))
-    state["busy"] = False
-    yield "state", state
+    if body.attachments:
+        return await document_requests.run(
+            chat_attachment_message, documents, body.message, body.attachments
+        )
+    return HumanMessage(content=body.message)
