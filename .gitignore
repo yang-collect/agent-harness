@@ -17,3 +17,6 @@ wheels/
 
 # Observability deployment credentials
 /deploy/observability/.env
+
+# Document database credentials
+/deploy/documents/.env
