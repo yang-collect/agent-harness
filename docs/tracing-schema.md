@@ -6,7 +6,7 @@
 
 给定 `thread_id` 能找到会话的历次执行，给定 `run_id` 能打开一次执行并逐步核对用户请求、模型实际输入输出、工具实际执行结果和最终回复。审批或澄清后，可以找到挂起前与恢复后的数据。工具结果发生改写时，可以定位是工具本身、Harness 中间件还是下一次模型调用引入了问题。
 
-应用启动时由宿主配置 OpenTelemetry SDK。直连模式下，工作台使用 Langfuse 项目密钥，通过 OTLP/HTTP 向 Langfuse 发送 trace。Collector 模式下，工作台使用 `OTEL_EXPORTER_OTLP_*` 配置发送 trace 和结构化日志，由 Collector 将 trace 转发到 Langfuse，日志可接入宿主的日志后端。当前本地 Collector 的日志和指标管道使用 `debug` exporter。本地端到端验收可用合成数据临时检查详细记录，或接入测试日志后端。[Collector 配置](../deploy/observability/otel-collector.yaml) · [Langfuse 支持的信号](https://langfuse.com/faq/all/opentelemetry-logs-metrics-span-links)
+应用启动时由宿主配置 OpenTelemetry SDK。直连模式下，工作台使用 Langfuse 项目密钥，通过 OTLP/HTTP 向 Langfuse 发送 trace。Collector 模式下，工作台使用全局 YAML 的 `telemetry` 配置发送 trace 和结构化日志，部署时可用 `OTEL_EXPORTER_OTLP_*` 覆盖。Collector 将 trace 转发到 Langfuse，日志可接入宿主的日志后端。当前本地 Collector 的日志和指标管道使用 `debug` exporter。本地端到端验收可用合成数据临时检查详细记录，或接入测试日志后端。[Collector 配置](../deploy/observability/otel-collector.yaml) · [Langfuse 支持的信号](https://langfuse.com/faq/all/opentelemetry-logs-metrics-span-links)
 
 ```mermaid
 flowchart LR
@@ -70,8 +70,8 @@ Span 名固定，模型名、工具名、子 Agent 名放属性。设置 `langfu
 
 | 字段 | 来源与约束 |
 | --- | --- |
-| `gen_ai.operation.name`、`gen_ai.provider.name` | 对应 LangChain 模型操作与供应商。普通聊天操作使用 `chat`。 |
-| `gen_ai.request.model`、`gen_ai.response.model` | 分别记录请求和供应商返回的模型名。响应模型名缺失时省略。 |
+| `gen_ai.operation.name`、`gen_ai.provider.name` | 普通聊天操作使用 `chat`。供应商优先取模型 YAML 的 `provider`，未配置时使用 LangChain 回调中的标识。Langfuse 也会在模型调用的 metadata 中保存 `provider`。 |
+| `gen_ai.request.model`、`gen_ai.response.model` | 请求模型优先取 LangChain 回调中的实际请求模型名，缺失时取模型 YAML 的 `model`。响应模型记录供应商返回的值。Langfuse 使用请求模型名匹配价格，请求模型缺失时使用响应模型名。 |
 | `gen_ai.response.finish_reasons` | 已知时记录供应商结束原因。 |
 | `gen_ai.usage.input_tokens`、`gen_ai.usage.output_tokens` | 复用 `TokenUsageCallbackHandler` 已归档的实际用量。流式合并一次，缺失时省略。 |
 | `harness.llm.purpose`、`harness.llm.caller` | 沿用 `chat`、`summarization` 和 `agent`、`tool` 的分类。 |
@@ -79,7 +79,7 @@ Span 名固定，模型名、工具名、子 Agent 名放属性。设置 `langfu
 | `langfuse.observation.usage_details` | 需要缓存、推理 token 明细时，由同一条用量记录映射成 JSON。映射时核对包含关系，避免将输入输出中已有的明细重复计费。 |
 | `langfuse.observation.model.parameters`、`langfuse.observation.completion_start_time` | 前者为允许记录的参数 JSON，后者为实际观察到首个生成片段时的 ISO 8601 时间。 |
 
-限额拦截由预算逻辑记录 `harness.limit.blocked`，包含维度和配置值。若模型回调已为该尝试建立 span，结束时标记 `blocked`、`executed=false`，用普通 observation 承载该尝试。实际调用的 token 用量仍按 `langchain.run_id` 归档一次。[模型预算](../harness/limits.py#L32) · [Langfuse 用量映射](https://langfuse.com/integrations/native/opentelemetry#observation-level-attributes)
+模型启动被预算拒绝时，按 `langchain.run_id` 记录一次 `harness.limit.blocked`，包含限额维度和配置值。若回调已建立步骤 span，该 span 标记为 `blocked` 和 `harness.executed=false`，以普通 observation 上报。其余拦截事件写入根 span。根 span 和结束日志的 `harness.model_calls` 只统计已获准执行的模型调用。实际调用的 token 用量仍按 `langchain.run_id` 归档一次。 [模型预算](../harness/limits.py) · [Langfuse 用量映射](https://langfuse.com/integrations/native/opentelemetry#observation-level-attributes)
 
 ### 工具调用与数据变换
 
@@ -103,7 +103,7 @@ Resource 使用 `service.name`（默认 `agent-harness`）、`service.version` �
 | `harness.interrupt.raised` | INFO | 中断 ID、类型与可用的工具调用 ID。由实际图中断触发。 |
 | `harness.interrupt.resumed` | INFO | 本次恢复处理的中断 ID 与类型。与同轮挂起事件匹配。 |
 | `harness.approval.decided` | INFO | 中断 ID、工具调用 ID、`harness.approval.decision`（`approve`、`reject`）。决定被接受后发出。 |
-| `harness.limit.blocked` | WARN | `harness.limit.dimension`、`harness.limit.value`、相应的工具名或模型名。按实际拦截记录。 |
+| `harness.limit.blocked` | WARN | `harness.limit.dimension`、`harness.limit.value`、模型的 `langchain.run_id` 或工具调用 ID 与工具名。按实际拦截记录。 |
 | `harness.tool.output_changed` | INFO | 工具调用 ID、裁剪原因、裁剪前后大小和可用的载荷引用。改写内容也随当前 Agent span 的事件保存。 |
 | `harness.step.failed` | WARN，终止级错误为 ERROR | `harness.step.kind`、`error.type`、`harness.reason`、相关载荷引用。日常成功步骤的详细记录在各自 span。 |
 | `harness.telemetry.capture_failed` | WARN | 采集阶段、失败类型、受影响的 `run_id` 或 span ID。内部错误限频记录。 |

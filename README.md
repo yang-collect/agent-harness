@@ -1,35 +1,144 @@
 # Agent Harness
 
+在工作台启用文档提交、后台处理和证据检索，见 [文档处理流水线](docs/document-processing-pipeline.md)。
+
 ## Agent Web 工作台
 
-在仓库根目录启动服务，然后打开 [工作台](http://127.0.0.1:8000) 或 [API 文档](http://127.0.0.1:8000/docs)。
+工作台由一个 FastAPI 进程提供。浏览器从 `/` 加载页面、从 `/static/` 加载原生 JavaScript 和 CSS，再通过同源的 `/api/` 访问后端。部署时保留仓库中的 `server/static/`，启动 Python 服务即可同时提供前端和后端。
+
+### 本地启动
+
+准备 Python 3.13、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和 Docker Compose。在仓库根目录的 `.env` 中填写智谱的 `API_KEY`，再启动 Agent 工作台和文档服务。
 
 ```bash
-uv run python main.py
+sh start.sh
 ```
 
-默认使用离线演示模型。可以点击「上海现在几点？」运行时间工具，点击「计算 (24 + 8) / 4」体验工具审批，或点击「制定一份学习计划」回答 Agent 的澄清问题。页面支持流式回复、新建和切换会话，以及查看工具结果。
+在工作台输入问题、添加附件，等服务端解析完成后一起发送。Agent 将问题和附件正文交给配置的模型，并流式返回回答。 [工作台](http://127.0.0.1:8000)
 
-要使用 [全局配置](config/global.yaml) 中的智谱模型，将 `API_KEY` 写入仓库根目录的 `.env`，再启动服务。切换供应商时，将 YAML 中的 `api_key_env` 改成对应的环境变量，并使用 SDK 的 API 基础地址。系统提示词和工具在 [Agent 配置](config/assistant.yaml) 中定义。
+若切换供应商，修改全局配置中的 `api_key_env`、`base_url` 和模型参数，并安装对应协议的 extra。系统提示词和工具由 Agent YAML 定义。 [全局配置](config/global.yaml) · [Agent 配置](config/assistant.yaml) · [协议与依赖](#llm-api-适配)
+
+只体验会话、工具调用和审批时，可以显式启动离线演示。
 
 ```bash
-uv run --extra openai --env-file .env python main.py --global-config config/global.yaml
+uv run --locked python main.py --global-config config/demo.yaml
 ```
 
-用 `--agent-config` 指定其他 Agent YAML，用 `--port` 修改监听端口。工作台面向本机单用户，服务监听 `127.0.0.1`，会话和暂停状态保存在当前服务进程内。
+用 `--agent-config` 指定其他 Agent YAML，用 `--port` 修改监听端口。服务固定监听 `127.0.0.1`。Nacos 用于可选的云端 Prompt 和 Skill，Langfuse 和 OpenTelemetry Collector 用于可选的观测。两套 Compose 可按需启动。 [Nacos 部署](deploy/README.md) · [观测部署](deploy/observability/README.md)
+
+### 在服务器上部署
+
+在服务器上将完整仓库放到部署目录，按本地启动的步骤配置模型。长期运行可交给 Linux systemd。以下示例使用 `/opt/agent-harness` 和已有的 `agentharness` 服务账号。将示例中的路径和账号换成实际值，并确保该账号可读取仓库和 `.env`。先在部署目录以该账号执行 `uv sync --locked --extra openai`，创建该服务使用的虚拟环境。
+
+将下面的内容保存为 `/etc/systemd/system/agent-harness.service`。
+
+```ini
+[Unit]
+Description=Agent Harness Workspace
+After=network.target
+
+[Service]
+User=agentharness
+WorkingDirectory=/opt/agent-harness
+EnvironmentFile=/opt/agent-harness/.env
+ExecStart=/opt/agent-harness/.venv/bin/python main.py --global-config config/global.yaml
+Restart=on-failure
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now agent-harness.service
+sudo systemctl status agent-harness.service
+```
+
+工作台面向单用户，所有能访问工作台的客户端共享同一个会话列表。保持单个 Web 进程。CLI 启用文档库时启动一个独立的文档 worker。重启会清除会话、待审批事项和待回答的澄清问题。
+
+远程访问时，从自己的电脑建立 SSH 转发，再打开本地的 `http://127.0.0.1:8000`。
+
+```bash
+ssh -N -L 127.0.0.1:8000:127.0.0.1:8000 user@host
+```
+
+如果已有带认证的 HTTPS 网关，可以通过同一域名的根路径转发页面、静态文件和 API。以同一主机的 Nginx 为例，在受认证保护的 `server` 块中加入以下配置。上游 Host 使用 `127.0.0.1`，以通过应用的 Host 校验。关闭响应缓冲，并将读超时设为足以覆盖 SSE 事件间的等待时间。
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8000;
+    proxy_http_version 1.1;
+    proxy_set_header Host 127.0.0.1;
+    proxy_buffering off;
+    proxy_read_timeout 300s;
+}
+```
+
+### 验证部署
+
+在应用所在主机运行以下命令。首条请求应返回 `{"mode":"demo"}` 或 `{"mode":"model"}`，其余两条应能读取页面和静态脚本。使用远程入口时，再通过该入口打开工作台并发送一条消息，确认回复能逐段显示。
+
+```bash
+curl -fsS http://127.0.0.1:8000/api/info
+curl -fsS -o /dev/null http://127.0.0.1:8000/
+curl -fsS -o /dev/null http://127.0.0.1:8000/static/app.js
+```
 
 API 通过 `POST /api/sessions` 创建会话，通过 `GET /api/sessions/{id}` 读取状态。`POST /api/sessions/{id}/run` 接收 `message`、`resume` 或 `retry` 三种操作中的一种，通过 SSE 返回 `delta`、`error` 和最终的 `state` 事件。恢复时在 `resume` 中按待处理事项的 ID 提交批准、拒绝或澄清答案。
 
-设置 `LANGFUSE_BASE_URL`、`LANGFUSE_PUBLIC_KEY` 和 `LANGFUSE_SECRET_KEY` 可直接向 Langfuse 上报 Agent 追踪，无需运行 OpenTelemetry Collector。使用 Collector 时，设置 `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` 导出追踪和结构化日志。用工作台的会话 ID 在 Langfuse 中查看历轮消息、模型和工具执行及中断恢复。 [观测部署与验证](deploy/observability/README.md)
+发送消息时可同时提交 `attachments`，每项包含 `document_id` 和已发布的 `generation`。只提交附件也可以发起对话，服务端会请求概述文档。会话状态中的对应用户消息包含附件名称和版本引用。 [文档处理流水线](docs/document-processing-pipeline.md)
+
+SSE 立即写出首个 `delta`。后续每批从第一条待写增量起最多等待 50 毫秒，待写文本的 UTF-8 大小累计达到 4 KiB 时提前写出。同一消息 ID 的相邻增量合并为一帧，其他增量按原顺序写出。收到 `error` 或最终 `state` 时，先写出待发送文本，再立即发送该事件。连接空闲时每 15 秒发送一条 SSE 注释作为心跳，代理读超时应长于心跳间隔。
+
+用 `--sse-flush-interval-ms 100` 调整窗口，设为 `0` 时逐帧写出。嵌入应用时可以传 `create_app(sse_flush_interval_ms=100)`。
+
+SSE 断开后，本次执行会在服务进程内继续。慢连接耗尽事件缓冲时，服务也会结束订阅。通过 `GET /api/sessions/{id}` 查询，`busy: true` 表示仍在执行，此时向同一会话再次提交会收到 409。工作台会自动读取会话状态，恢复已提交的消息和待办事项。
+
+CLI（`python main.py` 或 `start.sh`）启用文档库时，最多等待 worker 就绪 10 秒。停机按以下时限执行。
+
+- Uvicorn 先给 HTTP 响应 5 秒完成发送，再取消仍活跃的请求。
+- 应用开始关停后，后台 Agent 执行有 30 秒收尾。到期后应用取消剩余运行并等待资源清理。这也适用于直接嵌入 `create_app()` 的宿主。
+- 同时，CLI 停止文档接单和任务认领，给 worker 5 秒正常退出。超时后发出终止信号，再等 2 秒后强制终止。在 Unix 上信号覆盖 worker 进程组。遗留任务由 PostgreSQL 租约到期接管。父进程在已开始的文档操作和会话释放资源后关闭数据库连接池。宿主嵌入 `create_app()` 时可以传入 `document_worker` 管理器启用文档接单，并自行控制 worker 的退出时限。
+
+### 日志与排查
+
+前台启动时，在运行 `uv run` 的终端查看 Uvicorn 请求日志、应用启动错误和 Python 异常堆栈。使用 systemd 时，在服务器上查看同一进程的日志。
+
+```bash
+sudo journalctl -u agent-harness.service --since "30 minutes ago" --no-pager
+sudo journalctl -u agent-harness.service -f
+```
+
+| 现象 | 先查哪里 |
+| --- | --- |
+| 服务启动失败，或本机 `/api/info` 无响应 | 查看启动堆栈，检查端口占用、YAML 路径、模型协议依赖和 `api_key_env` 对应的环境变量。启用了云端 Prompt 或 Skill 时，再检查 Nacos 地址、权限和资源发布状态。 |
+| 页面打不开、样式丢失，或点击发送后无响应 | 在浏览器开发者工具的 **Network** 中检查 `/`、`/static/` 和 `/api/` 的请求，将结果与服务器上的 `curl` 对照。`400 Invalid host header` 时检查代理传给上游的 Host。 |
+| SSE 回复攒在一起返回，或在固定时间断开 | 在 **Network** 中检查 `POST /api/sessions/{id}/run`。若直连工作台可以逐段显示而经代理失败，检查代理缓冲和读超时。 |
+| 请求返回 HTTP 200，但页面提示 Agent 执行失败 | 检查 SSE 中的 `event: error`。从请求路径取会话 ID，在应用日志中搜索 `Agent execution failed for session` 和该 ID，查看紧随其后的异常堆栈。模型调用报 401 或 403 时，检查密钥、模型权限和基础 URL。 |
+| API 返回 404、409 或 422 | 查看响应 JSON 的 `detail`。旧会话在服务重启后会返回 404。409 常见于会话正在执行、待处理事项变更或已有中断。422 时检查请求体以及提交内容是否与当前审批或澄清事项匹配。 |
+
+需要查看单轮的模型、工具和审批过程时，向 Langfuse 导出 trace。工作台通过全局 YAML 的 `telemetry` 配置向 Collector 发送 trace 和结构化日志，默认地址为 `http://127.0.0.1:4318`。Collector 把 trace 转发到 Langfuse，把结构化日志写到 Collector 容器日志。直连 Langfuse 使用 `LANGFUSE_BASE_URL`、`LANGFUSE_PUBLIC_KEY` 和 `LANGFUSE_SECRET_KEY`。Uvicorn 访问日志和 Python 异常堆栈仍在应用进程的日志中。 [观测部署与验证](deploy/observability/README.md)
+
+从浏览器 **Network** 的会话请求路径或创建会话返回的 `id` 取得会话 ID。用它在 Langfuse 的 **Sessions** 中定位会话，打开对应执行，检查模型、工具步骤与耗时。每次恢复或重试都有自己的 `harness.run.id`，用相同的 `harness.turn.id` 串起同一轮。排查 Collector 时，在仓库根目录运行以下命令。
+
+```bash
+docker compose --project-directory deploy/observability ps
+curl -fsS http://127.0.0.1:13133/
+docker compose --project-directory deploy/observability logs --since=30m otel-collector
+```
+
+在 Collector 日志中按 `harness.thread.id` 查会话，或按 `Trace ID` 对照 Langfuse 的单次执行。优先查看 `harness.run.finished` 的结果和耗时，以及 `harness.step.failed` 的失败原因。若刚发送的消息在两处都找不到，先检查应用是否已带 OTLP 配置重启，以及 Collector 是否健康。若 Collector 有日志但 Langfuse 缺 trace，再检查 Collector 的导出错误、项目密钥和 Langfuse 服务状态。 [追踪与日志字段](docs/tracing-schema.md)
 
 ## YAML 配置
 
-全局 YAML 注册模型和子 Agent，并分别配置 Prompt 与 Skill 的 Nacos 地址和开关。单 Agent YAML 声明系统提示词、摘要策略、工具、Skill 和可委派的子 Agent。单 Agent 和摘要模型都支持引用全局模型别名，也支持内联填写模型配置。
+全局 YAML 注册模型、子 Agent 和 MCP 服务，并分别配置 Prompt 与 Skill 的 Nacos 地址和开关。单 Agent YAML 声明系统提示词、摘要策略、工具、Skill 和可委派的子 Agent。单 Agent 和摘要模型都支持引用全局模型别名，也支持内联填写模型配置。
 
 - [全局配置示例](examples/config/global.yaml)中的 `subagents.<name>.config` 相对于全局 YAML。子 Agent 使用与主 Agent 相同的配置格式，可继续引用其他子 Agent。加载时会检查循环引用。
 - [单 Agent 配置示例](examples/config/writer.yaml)中的 `skills.paths` 相对于该 Agent 的 YAML。`tools` 可填写内置工具名或宿主传给 `open_agent` 的注册表键，同名时优先使用宿主注册的工具。`mcp_tools` 从 `tools` 中标记 MCP 工具别名，供限额、审批和错误归因共用。省略或设为 `null` 时沿用旧配置 `tool_errors.mcp_tools`，显式列表优先，包括空列表。
 - `summary.trigger` 和 `summary.keep` 支持 `messages` 和 `tokens`。省略 `keep` 时保留 6 条消息，省略摘要模型时沿用当前 Agent 的模型。
 - 在当前 Agent 的 YAML 中用 `summary.prompt` 自定义会话摘要提示词。触发摘要时，`{messages}` 会替换成待压缩的历史消息。省略 `prompt` 时使用 LangChain 默认提示词。子 Agent 可在自己的 YAML 中单独配置。 [多行写法示例](examples/config/writer.yaml)
+- 在 Agent YAML 中设置 `task_notes: true`，让 Agent 在会话内记录进度、决策、发现和下一步。 [结构化任务笔记](#结构化任务笔记)
 - 在当前 Agent 的 YAML 中配置 `tool_output`，限制本地工具、注册为 LangChain 工具的 MCP 工具和子 Agent 委派的返回内容。 [限额配置](#工具结果限额)
 - 在顶层 Agent 的 YAML 中配置 `call_limits`，限制单次请求内的调用次数。 [调用次数限额](#调用次数限额)
 - 在当前 Agent 的 YAML 中配置 `tool_errors`，为失败的工具调用提供原因和处理提示。 [归因配置](#工具错误归因)
@@ -64,6 +173,49 @@ with open_agent(
 
 `open_agent` 在 `with` 块内保留云端 Skill 文件。应用也可用 `harness.config.load_global_config` 和 `load_agent_config` 单独校验 YAML，无需连接外部服务。
 
+### 原生 MCP 工具
+
+使用预设的 LangChain 文档搜索 Agent 体验 Streamable HTTP。准备上文的智谱模型凭据，在仓库根目录启动工作台，然后询问一个 LangChain 问题。 [全局配置](config/global.yaml) · [文档搜索 Agent](config/mcp_docs.yaml)
+
+```bash
+uv run --locked --extra openai --extra mcp --env-file .env python main.py \
+  --global-config config/global.yaml --agent-config config/mcp_docs.yaml
+```
+
+全局 YAML 的 `mcp_servers` 定义连接。HTTP 服务可用 `token_env` 指定 Bearer token 的环境变量名。`stdio` 服务填写 `command`、`args`，可选的 `cwd` 相对于全局 YAML 所在目录。`env` 将子进程变量名映射到宿主环境变量名。两种传输的 `discovery_timeout_seconds` 和 `call_timeout_seconds` 默认分别为 10 秒和 30 秒。
+
+```yaml
+mcp_servers:
+  docs:
+    transport: streamable_http
+    url: https://docs.example.com/mcp
+    token_env: DOCS_MCP_TOKEN
+  local_docs:
+    transport: stdio
+    command: python
+    args: [docs_server.py]
+    cwd: ./mcp
+    env: {DOCS_TOKEN: LOCAL_DOCS_TOKEN}
+```
+
+Agent YAML 的 `mcp` 逐个声明可用的远端工具。简写生成 `服务名__远端工具名`。如果远端名称含有点号，或生成的名称超过 64 个字符，请指定 `alias`。
+
+```yaml
+mcp:
+  docs:
+    - search
+    - name: docs.read_page
+      alias: docs_read_page
+tool_approval:
+  tools: [docs_read_page]
+call_limits:
+  mcp_calls: 5
+```
+
+- 原生 MCP 工具自动纳入 MCP 归因和 `mcp_calls` 限额。`tool_approval.mcp: true` 为顶层 Agent 的全部 MCP 工具启用审批。子 Agent 独立声明授权，顶层 Agent 要审批的同一远端工具只可授予顶层 Agent。
+- 脚本和其他应用用 `async with aopen_agent(global_path, agent_path)` 构建，再用 `ainvoke()` 或 `astream()` 执行。Harness 构建时读取被引用服务的目录，重建后取到更新的 schema。上下文退出时回收 `stdio` 子进程。
+- 当前支持 MCP Tools 的文本和结构化 JSON 结果。凭据只在传输层使用。远端超时可能发生在操作已提交之后，有副作用的调用应先核实结果再重试。
+
 ### 内置工具与 Docker 沙箱
 
 在 Agent 的 YAML 中列出需要的工具。`docker_sandbox` 是可选配置，下方列出了默认值。
@@ -96,6 +248,32 @@ tool_output:
 中间件在模型与会话摘要读取历史前裁剪工具结果。它优先保留最近的结果，长文本保留首尾，非文本块会移除。累计预算用完后，较早的结果保留工具调用 ID、状态和已有的 `artifact`，内容置空。裁剪后的消息写回会话状态。
 
 预算以 UTF-8 字节数保守估算文本 token，覆盖工具结果内容，包括并行调用和历史结果。模型的消息封装、工具定义及其他上下文另占预算。裁剪无需额外的模型调用。
+
+### 按工具组裁剪历史结果
+
+在 Agent YAML 中配置 `tool_history`。下例假设 Agent 注册了这些工具。工具名使用模型看到的名称，MCP 工具使用注册别名。
+
+```yaml
+tool_history:
+  trigger_tokens: 60000
+  keep_recent_batches: 2
+  groups:
+    lookups:
+      tools: [read_file, search_files]
+      action: omit
+    diagnostics:
+      tools: [run_tests, build_project]
+      action: excerpt
+      max_excerpt_bytes: 1024
+    writes:
+      tools: [apply_patch, create_commit]
+      action: keep
+```
+
+- 输入估算包含系统提示、消息和工具定义。超过 `trigger_tokens` 时，优先裁剪预计节省 token 最多的旧批次，只应用能缩短请求的替换。同一次模型回复发起的并行调用算一批。
+- 默认保护最近两批完整结果。即使设置为 `0`，也会等该批结果全部返回且模型已做出下一条回复，才允许裁剪。标记为错误的结果和未列入分组的工具保留原样。每个工具只能出现在一个分组中。
+- `omit` 用占位文本替换结果正文，`excerpt` 按 UTF-8 字节上限保留长文本的首尾，默认 512 字节，`keep` 保留结果。三种设置都保留工具调用和结果的配对。摘录是机械截取，重要发现可用 `task_notes` 记录。
+- 裁剪只作用于主模型请求。现有 `tool_output` 仍会独立裁剪会话状态，`summary` 仍会在主模型请求组装前按自己的阈值压缩会话。只需要请求级裁剪时，可以单独配置 `tool_history`。
 
 ### 调用次数限额
 
@@ -325,6 +503,8 @@ def build_coordinator(model):
 
 在 `SubagentSpec` 中可为每个角色指定 `model`、`tools` 和 `skills`。`skills` 接受 `SkillRegistry`，子 Agent 根据任务按需加载自己的 Skill。主 Agent 可以同时使用 `SkillsMiddleware`。委派支持 `invoke` 和 `ainvoke`，同一轮也可以发出多个工具调用。
 
+`SubagentSpec.skills` 和 YAML 角色配置使用各自的 Skill 注册表。Python 调用方直接组装角色中间件时，可以传入 `SkillsMiddleware(registry, use_invocation_skills=False)` 固定作用域，使目录、正文和资源都使用角色自己的注册表，显式选择从空列表开始。
+
 ## 澄清与回答
 
 `ClarificationMiddleware` 注册 `ask_clarification`。模型缺少继续任务所需的信息时可以调用该工具，应用从 `result["__interrupt__"]` 读取中断 ID 和 `item.value["question"]`。收到用户回答后，应用使用同一 `thread_id`，按中断 ID 提交 `{"answer": "用户回答"}`。中间件将回答作为工具结果交给模型，继续当前任务。回答必须是非空白字符串，校验失败后可以为同一个中断重新提交。
@@ -360,6 +540,27 @@ def run_conversation(agent, thread_id: str, text: str):
         result = agent.invoke(Command(resume=answers), config)
     return result["messages"][-1].text
 ```
+
+## 结构化任务笔记
+
+在 Agent YAML 中添加 `task_notes: true`，或在 Python 的 `create_agent(...)` 中注册 `harness.middleware.TaskNotesMiddleware()`。发布说明示例同时启用了 `summary` 和任务笔记。 [示例配置](examples/config/writer.yaml)
+
+Agent 在任务推进时调用 `update_task_notes`，用 `upsert` 写入或更新笔记、用 `remove` 删除过时的键。每条笔记包含稳定的 `key`、`kind` 和 `text`，可以用 `source` 记录文件路径、PDF 页码或 `chunk_id`。`kind` 可取 `progress`、`decision`、`finding` 和 `next_step`。例如，一条决策笔记可以这样写入。
+
+```json
+{
+  "upsert": [{
+    "key": "csv-api",
+    "kind": "decision",
+    "text": "保留已有 CSV 导出接口，以兼容现有调用方。",
+    "source": "migration.md#csv"
+  }]
+}
+```
+
+笔记保存在独立的 `task_notes` 图状态字段，消息摘要之后仍可读取。每轮请求优先带入最近写入的笔记，正文最多 2,000 字符。Agent 可以通过 `read_task_notes` 按类型分页读取更早的笔记，Python 调用方可以从结果或检查点读取 `task_notes`。
+
+跨请求续做时，构建 Agent 要传入 checkpointer，后续调用使用同一个 `thread_id`。工作台默认用进程内检查点，笔记随当前会话保留到进程退出。嵌入应用可以向 `open_agent` 或 `aopen_agent` 传入持久化 checkpointer，并在重启后用原 `thread_id` 继续。每次子 Agent 委派都从独立状态启动，子 Agent 可以把重要结论返回给主 Agent 记录。
 
 ## 摘要、Todo 和长期记忆
 
