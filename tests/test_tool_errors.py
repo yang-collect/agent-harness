@@ -1,5 +1,6 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 
 from langchain.agents import create_agent
@@ -62,6 +63,41 @@ def tool_messages(messages):
 
 
 class ToolErrorTests(TestCase):
+    def test_preserves_existing_timeout_for_the_same_tool_call(self):
+        request = SimpleNamespace(
+            tool=lookup, tool_call={"id": "one", "name": "lookup", "args": {}}
+        )
+        middleware = ToolErrorMiddleware()
+        for reported, expected in (
+            ("timeout", "timeout"),
+            ([], "reported_failure"),
+            (None, "reported_failure"),
+        ):
+            metadata = (
+                {"tool_error": {"kind": reported, "exception_type": "TimeoutError"}}
+                if reported is not None
+                else {}
+            )
+            message = ToolMessage(
+                "Private details",
+                tool_call_id="one",
+                status="error",
+                response_metadata=metadata,
+            )
+            result = middleware.wrap_tool_call(
+                request, lambda _, message=message: message
+            )
+            error = result.response_metadata["tool_error"]
+            self.assertEqual(error["kind"], expected)
+            self.assertNotIn("Private details", result.content)
+            if expected == "timeout":
+                self.assertEqual(error["exception_type"], "TimeoutError")
+                self.assertIn("Check whether the operation completed", result.content)
+        unmatched = message.model_copy(update={"tool_call_id": "another"})
+        self.assertIs(
+            middleware.wrap_tool_call(request, lambda _: unmatched), unmatched
+        )
+
     def test_attributes_parallel_failures_by_call_id_and_preserves_success(self):
         model = RecordingModel(
             responses=[

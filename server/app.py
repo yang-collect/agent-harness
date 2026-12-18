@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import ExitStack, aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
@@ -16,7 +16,7 @@ from opentelemetry._logs import Logger
 from opentelemetry.trace import Tracer
 from starlette.types import Receive, Scope, Send
 
-from harness.agents.configured import open_agent
+from harness.agents.configured import aopen_agent
 from harness.community.telemetry import open_otlp_telemetry
 
 from .demo import DemoModel
@@ -70,7 +70,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        with ExitStack() as stack:
+        async with AsyncExitStack() as stack:
             # 只有调用方未注入 tracer/logger（如测试场景）时才开启 OTLP 导出。
             configured = stack.enter_context(
                 open_otlp_telemetry(
@@ -79,8 +79,8 @@ def create_app(
             )
             # configured 为 None 表示未启用 OTLP，此时退回到调用方传入（或空）的 tracer/logger。
             env_tracer, env_logger = configured or (None, None)
-            app.state.graph = stack.enter_context(
-                open_agent(
+            app.state.graph = await stack.enter_async_context(
+                aopen_agent(
                     selected_config,
                     agent_config,
                     # 注册演示模型适配器：配置文件中引用 "local-demo" 时即使用 DemoModel。
@@ -94,7 +94,7 @@ def create_app(
             try:
                 yield
             finally:
-                # 先释放会话管理器，再退出 open_agent 上下文关闭图。
+                # 先释放会话管理器，再退出 aopen_agent 上下文关闭图。
                 del app.state.sessions
 
     app = FastAPI(title="Harness Workspace", lifespan=lifespan)

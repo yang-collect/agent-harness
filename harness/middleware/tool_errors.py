@@ -16,6 +16,7 @@ from langgraph.types import Command
 
 from harness._internal import SUBAGENT_TOOL_METADATA_KEY
 from harness.limits import CallLimitExceededError
+from harness.mcp import MCPToolError
 
 type ToolResult = ToolMessage | Command[Any] | list[ToolMessage | Command[Any]]
 
@@ -36,12 +37,20 @@ _HINTS = {
 class ToolErrorMiddleware(AgentMiddleware):
     """把错误归因写入 ToolMessage 的 content 与 response_metadata。"""
 
-    def __init__(self, *, mcp_tools: Iterable[str] = ()) -> None:
+    def __init__(
+        self, *, mcp_tools: Iterable[str] = (), only_tools: Iterable[str] | None = None
+    ) -> None:
         self._mcp_tools = frozenset(mcp_tools)
+        self._only_tools = None if only_tools is None else frozenset(only_tools)
 
     def wrap_tool_call(
         self, request: ToolCallRequest, handler: Callable[[ToolCallRequest], ToolResult]
     ) -> ToolResult:
+        if (
+            self._only_tools is not None
+            and request.tool_call["name"] not in self._only_tools
+        ):
+            return handler(request)
         try:
             result = handler(request)
         except Exception as error:
@@ -58,6 +67,11 @@ class ToolErrorMiddleware(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolResult]],
     ) -> ToolResult:
+        if (
+            self._only_tools is not None
+            and request.tool_call["name"] not in self._only_tools
+        ):
+            return await handler(request)
         try:
             result = await handler(request)
         except Exception as error:
@@ -72,7 +86,9 @@ class ToolErrorMiddleware(AgentMiddleware):
     def _from_exception(
         self, request: ToolCallRequest, error: Exception
     ) -> ToolMessage:
-        if isinstance(error, ToolInvocationError):
+        if isinstance(error, MCPToolError):
+            kind = error.kind
+        elif isinstance(error, ToolInvocationError):
             kind = "invalid_arguments"
         elif isinstance(error, TimeoutError):
             kind = "timeout"
@@ -130,8 +146,22 @@ class ToolErrorMiddleware(AgentMiddleware):
         # 只归因当前 tool_call 产生的错误消息,不碰其他调用的结果。
         if message.status != "error" or message.tool_call_id != request.tool_call["id"]:
             return message
+        attribution = message.response_metadata.get("tool_error")
+        reported_kind = (
+            attribution.get("kind") if isinstance(attribution, dict) else None
+        )
         if request.tool is None:
             kind = "unknown_tool"
+        elif isinstance(reported_kind, str) and reported_kind in _HINTS:
+            exception_type = attribution.get("exception_type")
+            return self._format_error(
+                request,
+                message,
+                reported_kind,
+                exception_type
+                if isinstance(exception_type, str) and exception_type.isidentifier()
+                else None,
+            )
         elif message.text.startswith(
             _VALIDATION_PREFIX.format(tool_name=request.tool_call["name"])
         ):

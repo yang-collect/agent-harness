@@ -1,9 +1,12 @@
+import asyncio
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
-from unittest import TestCase
+from threading import Event
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -13,8 +16,10 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from harness.agents.configured import open_agent
+from harness.agents.configured import aopen_agent, open_agent
 from harness.config import ConfigError, load_agent_config, load_global_config
+from harness.skills import SkillRegistry
+from harness.skills.middleware import SkillsContext
 from tests.helpers import RecordingModel, tool_call
 from tests.test_nacos import json_response, login_response, skill_zip
 
@@ -23,6 +28,97 @@ from tests.test_nacos import json_response, login_response, skill_zip
 def heading() -> str:
     """Return the document heading."""
     return "Release notes"
+
+
+class AsyncConfigTests(IsolatedAsyncioTestCase):
+    async def test_failed_child_cloud_build_releases_already_open_registries(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        global_file = root / "global.yaml"
+        global_file.write_text(
+            "models: {main: {protocol: demo, model: demo}}\n"
+            "cloud:\n  skills: {enabled: true, base_url: 'http://localhost', username: test, password_env: PASS}\n"
+            "subagents: {child: {description: Review, config: child.yaml}}\n",
+            encoding="utf-8",
+        )
+        agent_file = root / "agent.yaml"
+        agent_file.write_text(
+            "model: main\nsubagents: [child]\nskills: {cloud_names: [guide]}\n",
+            encoding="utf-8",
+        )
+        (root / "child.yaml").write_text(
+            "model: main\nsystem_prompt: Review\nskills: {cloud_names: [missing]}\n",
+            encoding="utf-8",
+        )
+        released = Event()
+
+        class Nacos:
+            @contextmanager
+            def open_skill_registry(self, name, **kwargs):
+                if name == "missing":
+                    raise RuntimeError("child resource unavailable")
+                try:
+                    yield SkillRegistry(())
+                finally:
+                    released.set()
+
+        with (
+            patch("harness.agents.configured._nacos_client", return_value=Nacos()),
+            self.assertRaisesRegex(RuntimeError, "child resource unavailable"),
+        ):
+            async with aopen_agent(
+                global_file,
+                agent_file,
+                adapters={"demo": lambda **kwargs: RecordingModel(responses=[])},
+            ):
+                self.fail("The failed build must not yield a graph")
+        self.assertTrue(released.is_set())
+
+    async def test_cancelled_cloud_build_waits_for_worker_and_closes_resources(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        global_file = root / "global.yaml"
+        global_file.write_text(
+            "models: {main: {protocol: demo, model: demo}}\n"
+            "cloud:\n  skills: {enabled: true, base_url: 'http://localhost', username: test, password_env: PASS}\n",
+            encoding="utf-8",
+        )
+        agent_file = root / "agent.yaml"
+        agent_file.write_text(
+            "model: main\nskills: {cloud_names: [guide]}\n", encoding="utf-8"
+        )
+        entered = asyncio.Event()
+        release = Event()
+        closed = Event()
+        loop = asyncio.get_running_loop()
+
+        class Nacos:
+            @contextmanager
+            def open_skill_registry(self, *args, **kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(timeout=2):
+                    raise TimeoutError("Nacos preparation blocked the event loop")
+                try:
+                    yield SkillRegistry(())
+                finally:
+                    closed.set()
+
+        async def build():
+            async with aopen_agent(
+                global_file,
+                agent_file,
+                adapters={"demo": lambda **kwargs: RecordingModel(responses=[])},
+            ):
+                self.fail("The cancelled build must not yield a graph")
+
+        with patch("harness.agents.configured._nacos_client", return_value=Nacos()):
+            task = asyncio.create_task(build())
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                task.cancel()
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertTrue(closed.is_set())
 
 
 class ConfigTests(TestCase):
@@ -55,6 +151,25 @@ class ConfigTests(TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(dedent(content).lstrip(), encoding="utf-8")
         return path
+
+    def test_top_level_clarification_rejects_boolean_checkpointer_at_build_time(self):
+        self.agent_file.write_text(
+            "model: main\nclarification: true\n", encoding="utf-8"
+        )
+        for invalid in (None, False, True):
+            with (
+                self.subTest(checkpointer=invalid),
+                self.assertRaisesRegex(
+                    ConfigError, "clarification requires a checkpointer"
+                ),
+                open_agent(
+                    self.global_file,
+                    self.agent_file,
+                    checkpointer=invalid,
+                    adapters={"demo": lambda **kwargs: RecordingModel(responses=[])},
+                ),
+            ):
+                pass
 
     def test_loading_yaml_does_not_import_agent_runtime(self):
         result = subprocess.run(
@@ -108,7 +223,24 @@ class ConfigTests(TestCase):
                 AIMessage(content="Done"),
             ]
         )
-        editor = RecordingModel(responses=[AIMessage(content="Edited")])
+        self.write(
+            "roles/editor.yaml",
+            """
+            model: {protocol: demo, model: editor}
+            system_prompt: Edit for clarity.
+            skills: {paths: [./editor-skills]}
+            """,
+        )
+        self.write(
+            "roles/editor-skills/release/SKILL.md",
+            "---\nname: release\ndescription: Edit release notes\n---\nCheck each entry.\n",
+        )
+        editor = RecordingModel(
+            responses=[
+                tool_call("load_skill", {"name": "release"}),
+                AIMessage(content="Edited"),
+            ]
+        )
 
         with open_agent(
             self.global_file,
@@ -118,11 +250,27 @@ class ConfigTests(TestCase):
                 "demo": lambda *, model: {"writer": writer, "editor": editor}[model]
             },
         ) as agent:
-            result = agent.invoke({"messages": [{"role": "user", "content": "Draft."}]})
+            result = agent.invoke(
+                {"messages": [{"role": "user", "content": "Draft."}]},
+                context=SkillsContext(
+                    active_skills=("release",),
+                    skill_registry=SkillRegistry(self.agent_file.parent / "skills"),
+                ),
+            )
 
         self.assertIn("Write the release notes.", writer.requests[0][0].text)
         self.assertIn("Edit the document", writer.requests[0][0].text)
-        self.assertEqual(editor.requests[0][0].text, "Edit for clarity.")
+        self.assertIn("Edit for clarity.", editor.requests[0][0].text)
+        self.assertIn("Edit release notes", editor.requests[0][0].text)
+        self.assertNotIn("List breaking changes first.", editor.requests[0][0].text)
+        self.assertEqual(
+            [
+                message.text
+                for message in editor.requests[1]
+                if isinstance(message, ToolMessage)
+            ],
+            ["Check each entry.\n"],
+        )
         self.assertEqual(
             [
                 message.text
