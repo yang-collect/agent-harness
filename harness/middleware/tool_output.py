@@ -4,8 +4,11 @@ from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain_core.messages import ToolMessage
 from langgraph.runtime import Runtime
 
-DEFAULT_MAX_TOKENS_PER_RESULT = 2_000
-DEFAULT_MAX_TOTAL_TOKENS = 8_000
+from harness._internal.defaults import (
+    DEFAULT_MAX_TOKENS_PER_RESULT,
+    DEFAULT_MAX_TOTAL_TOKENS,
+)
+
 _TRUNCATED = b"\n[truncated]\n"
 _NON_TEXT_OMITTED = "[non-text tool content omitted]"
 

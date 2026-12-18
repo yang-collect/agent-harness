@@ -138,6 +138,7 @@ class OpenAIProtocolTests(TestCase):
                 LLMConfig(
                     protocol="openai-chat-completions",
                     model="gateway/model:latest",
+                    provider="gateway-vendor",
                     base_url="https://gateway.example/compat/v1",
                     api_key_env="TEST_GATEWAY_KEY",
                     options={"http_client": client},
@@ -151,7 +152,12 @@ class OpenAIProtocolTests(TestCase):
 
         self.assertEqual(result["messages"][-1].text, "The answer is 10.")
         self.assertEqual(request_count, 2)
-        self.assertEqual(usage.report().total["total_tokens"], 30)
+        report = usage.report()
+        self.assertEqual(report.total["total_tokens"], 30)
+        self.assertEqual({call.provider for call in report.calls}, {"gateway-vendor"})
+        self.assertEqual(
+            {call.request_model for call in report.calls}, {"gateway/model:latest"}
+        )
 
     def test_chat_stream_collects_gateway_usage_when_enabled(self):
         def handle(request):

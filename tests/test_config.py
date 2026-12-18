@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
@@ -53,6 +55,27 @@ class ConfigTests(TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(dedent(content).lstrip(), encoding="utf-8")
         return path
+
+    def test_loading_yaml_does_not_import_agent_runtime(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys\n"
+                    "from harness.config import load_agent_config\n"
+                    "config = load_agent_config(sys.argv[1])\n"
+                    "assert config.docker_sandbox.image == 'alpine:3.22'\n"
+                    "assert config.tool_output.max_tokens_per_result == 2000\n"
+                    "assert not {'harness.middleware', 'harness.tools', 'langchain', 'langgraph.graph'} & sys.modules.keys()"
+                ),
+                str(self.write("config.yaml", "model: main\ntool_output: {}\n")),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_builds_agent_with_registered_tool_local_skill_and_subagent(self):
         self.write(
