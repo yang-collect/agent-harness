@@ -36,9 +36,12 @@ from harness.llm import ChatModelAdapter, create_chat_model
 from harness.mcp import MCPToolReference
 from harness.middleware import (
     ClarificationMiddleware,
+    TaskNotesMiddleware,
     TokenEstimationMiddleware,
     ToolApprovalMiddleware,
     ToolErrorMiddleware,
+    ToolHistoryMiddleware,
+    ToolHistoryPolicy,
     ToolOutputMiddleware,
 )
 from harness.skills import SkillError, SkillRegistry
@@ -427,6 +430,8 @@ def _resolve_tools(
         reserved.add("delegate")
     if enable_clarification:
         reserved.update(tool.name for tool in ClarificationMiddleware.tools)
+    if config.task_notes:
+        reserved.update(tool.name for tool in TaskNotesMiddleware.tools)
     if config.skills.paths or (
         settings.cloud.skills.enabled and config.skills.cloud_names
     ):
@@ -452,6 +457,15 @@ def _resolve_tools(
                 f"{path}: mcp.{reference.server}: duplicate tool name {name!r}"
             )
         reserved.add(name)
+    if config.tool_history is not None:
+        for group_name, group in config.tool_history.groups.items():
+            if unknown := sorted(set(group.tools) - reserved):
+                _LOGGER.warning(
+                    "%s: tool_history.groups.%s.tools: unregistered names retained for history: %s",
+                    path,
+                    group_name,
+                    ", ".join(unknown),
+                )
     return resolved
 
 
@@ -553,6 +567,8 @@ def _build_parts(
                 ),
             )
         )
+    if config.task_notes:
+        middleware.append(TaskNotesMiddleware())
     if registry:
         middleware.append(
             SkillsMiddleware(registry, use_invocation_skills=not is_subagent)
@@ -587,6 +603,19 @@ def _build_parts(
                 )
             )
         middleware.append(SubagentsMiddleware(specs))
+    if config.tool_history is not None:
+        history = config.tool_history
+        middleware.append(
+            ToolHistoryMiddleware(
+                trigger_tokens=history.trigger_tokens,
+                keep_recent_batches=history.keep_recent_batches,
+                policies={
+                    name: ToolHistoryPolicy(group.action, group.max_excerpt_bytes)
+                    for group in history.groups.values()
+                    for name in group.tools
+                },
+            )
+        )
     if config.token_estimation:
         middleware.append(TokenEstimationMiddleware())
     return model, prompt, middleware

@@ -248,6 +248,34 @@ class _ToolOutputConfig(_Settings):
     max_total_tokens: PositiveInt = DEFAULT_MAX_TOTAL_TOKENS
 
 
+class _ToolHistoryGroup(_Settings):
+    tools: Annotated[list[Name], Field(min_length=1)]
+    action: Literal["keep", "excerpt", "omit"]
+    max_excerpt_bytes: PositiveInt | None = None
+
+    @model_validator(mode="after")
+    def validate_excerpt(self) -> Self:
+        if self.max_excerpt_bytes is not None and self.action != "excerpt":
+            raise ValueError("max_excerpt_bytes requires action: excerpt")
+        return self
+
+
+class _ToolHistoryConfig(_Settings):
+    trigger_tokens: PositiveInt
+    keep_recent_batches: Annotated[int, Field(ge=0)] = 2
+    groups: Annotated[dict[Name, _ToolHistoryGroup], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def validate_unique_tools(self) -> Self:
+        seen = set()
+        for group in self.groups.values():
+            for tool in group.tools:
+                if tool in seen:
+                    raise ValueError(f"tool {tool!r} appears more than once in groups")
+                seen.add(tool)
+        return self
+
+
 class _ToolErrorConfig(_Settings):
     mcp_tools: list[Name] = Field(default_factory=list)
 
@@ -281,10 +309,12 @@ class AgentConfig(_Settings):
     system_prompt: NonBlank | None = None
     cloud_prompt: _CloudPrompt | None = None
     summary: _SummaryConfig | None = None
+    task_notes: bool = False
     token_estimation: bool = False
     clarification: bool = False
     tool_approval: _ToolApprovalConfig | None = None
     tool_output: _ToolOutputConfig | None = None
+    tool_history: _ToolHistoryConfig | None = None
     tool_errors: _ToolErrorConfig | None = None
     call_limits: CallLimitsConfig | None = None
     tools: list[Name] = Field(default_factory=list)

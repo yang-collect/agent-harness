@@ -1,6 +1,6 @@
 """估算 Agent 聊天模型请求的输入规模。"""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from math import ceil
 from typing import Any
 from unicodedata import east_asian_width
@@ -8,6 +8,7 @@ from unicodedata import east_asian_width
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.tools import BaseTool
 
 
 class TokenEstimationMiddleware(AgentMiddleware):
@@ -31,20 +32,30 @@ class TokenEstimationMiddleware(AgentMiddleware):
 
     @staticmethod
     def _emit_estimate(request: ModelRequest[Any]) -> None:
-        # system_message 与 messages 分开存放,估算前要先拼出完整的请求消息列表。
-        messages = request.messages
-        if request.system_message is not None:
-            messages = [request.system_message, *messages]
-        baseline = count_tokens_approximately(messages, tools=request.tools)
-        # LangChain 的近似计数把每个字符按 1/4 个 Token 计,因此要把消息文本中的
-        # 宽字符与全角字符补偿到约 1 个 Token。
-        wide_chars = sum(_wide_message_characters(message) for message in messages)
         request.runtime.stream_writer(
             {
                 "type": "token_estimate",
-                "estimated_input_tokens": baseline + ceil(wide_chars * 0.75)+3000, # 加上 3k 的输出预估
+                "estimated_input_tokens": estimate_request_input(request) + 3000,
             }
         )
+
+
+def estimate_request_input(request: ModelRequest[Any]) -> int:
+    messages = request.messages
+    if request.system_message is not None:
+        messages = [request.system_message, *messages]
+    return estimate_message_tokens(messages, tools=request.tools)
+
+
+def estimate_message_tokens(
+    messages: Sequence[BaseMessage],
+    *,
+    tools: list[BaseTool | dict[str, Any]] | None = None,
+) -> int:
+    baseline = count_tokens_approximately(messages, tools=tools)
+    # 补偿近似计数中宽字符和全角字符的成本。
+    wide_chars = sum(_wide_message_characters(message) for message in messages)
+    return baseline + ceil(wide_chars * 0.75)
 
 
 def _wide_characters(text: str) -> int:

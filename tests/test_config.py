@@ -171,6 +171,28 @@ class ConfigTests(TestCase):
             ):
                 pass
 
+    def test_unknown_history_tool_warns_without_rejecting_legacy_policy(self):
+        self.agent_file.write_text(
+            "model: main\ntools: [current_time]\n"
+            "tool_history:\n  trigger_tokens: 100\n  groups:\n"
+            "    old: {tools: [current_time, retired_tool], action: omit}\n",
+            encoding="utf-8",
+        )
+        with (
+            self.assertLogs("harness.agents.configured", level="WARNING") as logs,
+            open_agent(
+                self.global_file,
+                self.agent_file,
+                adapters={"demo": lambda **kwargs: RecordingModel(responses=[])},
+            ),
+        ):
+            pass
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn(str(self.agent_file), logs.output[0])
+        self.assertIn("tool_history.groups.old.tools", logs.output[0])
+        self.assertIn("retired_tool", logs.output[0])
+        self.assertNotIn("current_time", logs.output[0])
+
     def test_loading_yaml_does_not_import_agent_runtime(self):
         result = subprocess.run(
             [
@@ -191,6 +213,74 @@ class ConfigTests(TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tool_history_applies_yaml_groups_to_requests_only(self):
+        @tool
+        def lookup(kind: str) -> str:
+            """Return a long source document."""
+            return kind + " " + "lookup " * 500
+
+        @tool
+        def diagnostics() -> str:
+            """Return long diagnostic output."""
+            return "BEGIN " + "diagnostics " * 500 + " END"
+
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            tools: [lookup, diagnostics, heading]
+            tool_history:
+              trigger_tokens: 500
+              keep_recent_batches: 1
+              groups:
+                lookups: {tools: [lookup], action: omit}
+                logs: {tools: [diagnostics], action: excerpt, max_excerpt_bytes: 50}
+                titles: {tools: [heading], action: keep}
+            """,
+        )
+        fresh = tool_call("lookup", {"kind": "fresh"})
+        fresh.tool_calls[0]["id"] = "fresh-lookup"
+        recording = RecordingModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "old", "name": "lookup", "args": {"kind": "old"}},
+                        {"id": "logs", "name": "diagnostics", "args": {}},
+                        {"id": "title", "name": "heading", "args": {}},
+                    ],
+                ),
+                fresh,
+                AIMessage(content="Done"),
+            ]
+        )
+        with open_agent(
+            self.global_file,
+            self.agent_file,
+            tools={"lookup": lookup, "diagnostics": diagnostics, "heading": heading},
+            adapters={"demo": lambda *, model: recording},
+        ) as agent:
+            result = agent.invoke({"messages": [{"role": "user", "content": "Review"}]})
+
+        def contents(messages):
+            return {
+                message.tool_call_id: message.content
+                for message in messages
+                if isinstance(message, ToolMessage)
+            }
+
+        original = contents(result["messages"])
+        self.assertEqual(contents(recording.requests[1])["old"], original["old"])
+        seen = contents(recording.requests[2])
+        self.assertEqual(set(seen), set(original))
+        self.assertEqual(seen["old"], "[Earlier tool output omitted]")
+        self.assertTrue(seen["logs"].startswith("BEGIN"))
+        self.assertTrue(seen["logs"].endswith("END"))
+        self.assertLessEqual(len(seen["logs"].encode()), 50)
+        self.assertEqual(seen["title"], original["title"])
+        self.assertEqual(seen["fresh-lookup"], original["fresh-lookup"])
+        self.assertGreater(len(original["logs"]), 50)
 
     def test_builds_agent_with_registered_tool_local_skill_and_subagent(self):
         self.write(
@@ -315,6 +405,64 @@ class ConfigTests(TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["type"], "token_estimate")
         self.assertGreater(events[0]["estimated_input_tokens"], 50)
+
+    def test_task_notes_survive_summary_and_stay_in_their_thread(self):
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            task_notes: true
+            summary:
+              model: compact
+              trigger: {unit: messages, value: 6}
+              keep: {unit: messages, value: 2}
+            """,
+        )
+        note = {
+            "key": "csv-api",
+            "kind": "decision",
+            "text": "Keep the public CSV API unchanged.",
+            "source": "migration.md#csv",
+        }
+        writer = RecordingModel(
+            responses=[
+                tool_call("update_task_notes", {"upsert": [note]}),
+                AIMessage(content="Recorded."),
+                AIMessage(content="Still working."),
+                AIMessage(content="Resumed."),
+                AIMessage(content="New task."),
+            ]
+        )
+        summarizer = RecordingModel(responses=[AIMessage(content="Earlier work.")])
+        checkpointer = InMemorySaver()
+        config = {"configurable": {"thread_id": "release"}}
+        with open_agent(
+            self.global_file,
+            self.agent_file,
+            checkpointer=checkpointer,
+            adapters={
+                "demo": lambda *, model: {"writer": writer, "summarizer": summarizer}[
+                    model
+                ]
+            },
+        ) as agent:
+            for text in (
+                "Start the release.",
+                "Inspect the implementation.",
+                "Continue.",
+            ):
+                result = agent.invoke({"messages": [("user", text)]}, config)
+            other = agent.invoke(
+                {"messages": [("user", "Start a new task.")]},
+                {"configurable": {"thread_id": "other"}},
+            )
+
+        self.assertEqual(len(summarizer.requests), 1)
+        self.assertEqual(result["task_notes"], {"csv-api": note})
+        self.assertTrue(any(note["source"] in msg.text for msg in writer.requests[-2]))
+        self.assertFalse(any(note["source"] in msg.text for msg in result["messages"]))
+        self.assertFalse(any(note["source"] in msg.text for msg in writer.requests[-1]))
+        self.assertFalse(other.get("task_notes"))
 
     def test_open_agent_enables_clarification_from_yaml(self):
         self.write(
@@ -700,6 +848,10 @@ class ConfigTests(TestCase):
             (
                 "model: main\nsummary: {trigger: {unit: messages, value: 5}, keep: {unit: messages, value: 6}}",
                 "summary",
+            ),
+            (
+                "model: main\ntool_history: {trigger_tokens: 10, groups: {a: {tools: [heading], action: omit}, b: {tools: [heading], action: keep}}}",
+                "tool_history",
             ),
         ):
             with self.subTest(snippet=snippet):
