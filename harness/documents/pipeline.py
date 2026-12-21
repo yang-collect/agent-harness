@@ -44,6 +44,9 @@ from .worker import Worker
 from .workflow import DocumentWorkflow
 
 _DEFAULT_INDEX = object()
+# 外部索引候选的事务外收集上限:候选按相关性降序,超出部分命中概率低;
+# 放弃无限早停,换取本地只读快照不被外部索引的延迟长期占用。
+_SEARCH_CANDIDATE_LIMIT = 1000
 # PostgreSQL 的 btrim 默认只裁空格。这里使用 Python str.strip() 的空白字符集。
 _TEXT_WHITESPACE = (
     "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
@@ -53,6 +56,7 @@ _TEXT_WHITESPACE = (
 
 
 def _read_chunk(row) -> dict:
+    """把块的数据库行整理为对外字典：合并 span、反序列化 JSON 列并剔除任务归属字段。"""
     chunk = dict(row)
     start, end = chunk.pop("span_start"), chunk.pop("span_end")
     chunk["span"] = [start, end] if start is not None else None
@@ -70,6 +74,12 @@ def _resolve_parser(
     parsers: Mapping[tuple[str, str], Parser],
     defaults: Mapping[str, Parser],
 ) -> Parser:
+    """按配置的 parser_rules 匹配格式对应的解析器，无命中时回退默认表。
+
+    规则未指定版本且与默认解析器同名时直接复用默认项；规则命中但
+    找不到支持该格式的解析器抛 invalid_config，完全没有命中且默认
+    表也没有该格式抛 unsupported_format。
+    """
     for rule in config["parser_rules"]:
         if canonical_format(rule["format"]) != fmt:
             continue
@@ -112,6 +122,7 @@ def _parser_selection(
     parsers: Mapping[tuple[str, str], Parser],
     defaults: Mapping[str, Parser],
 ) -> dict:
+    """解析器选择的包装：失败不抛错，而是返回携带 error 的字典。"""
     try:
         parser = _resolve_parser(fmt, config, parsers, defaults)
     except PipelineError as error:
@@ -127,15 +138,26 @@ class DocumentPipeline:
         dsn: str,
         *,
         schema: str = "harness_documents",
+        # 哨兵默认值区分三态:缺省用内置 Postgres 索引,显式 None 禁用索引,
+        # 其余为外部索引实现;两种索引的读快照策略不同。
         index: Index | None | object = _DEFAULT_INDEX,
         parsers: Iterable[Parser] = (),
         adapters: Adapters | None = None,
         fetch: Callable[[str], Download] | None = None,
         allowed_hosts: set[str] | None = None,
         knowledge_config: Mapping[Scope, dict] | None = None,
+        # 默认与 deploy/documents/ocr/paddle_service.py 的请求体上限同源;
+        # OCR 服务以 HARNESS_DOCUMENT_MAX_SOURCE_BYTES 对齐,调整时两侧同步。
         max_source_bytes: int = 25 * 1024 * 1024,
         clock: Callable[[], float] | None = None,
     ) -> None:
+        """组装存储、索引、解析器表、适配器与 worker，构成完整流水线。
+
+        index 参数支持三态：缺省用内置 Postgres 索引，显式 None 禁用
+        索引，其余为外部索引实现；解析器按名称与版本注册，同键以先
+        注册者优先，标记为 default 的解析器按其支持的格式建立默认
+        映射。
+        """
         if type(max_source_bytes) is not int or max_source_bytes <= 0:
             raise ValueError("max_source_bytes must be a positive integer")
         self.store = Store(dsn, schema)
@@ -172,11 +194,19 @@ class DocumentPipeline:
         )
 
     def close(self) -> None:
+        """关闭底层存储的连接池。"""
         self.store.close()
 
     def _source_input(
         self, source: Source
     ) -> tuple[bytes | None, str | None, str | None, str | None]:
+        """校验提交来源，拆出内容字节、格式、内容哈希与外部标识。
+
+        external 来源必须携带 connector_id 与 external_id，连接器字段
+        不允许出现在本地来源上；远程来源要求合法的 HTTP(S) URL 且不得
+        携带内联数据；本地内容编码为 UTF-8 字节并做大小上限校验。
+        远程来源返回的内容字节与哈希为 None。
+        """
         external = None
         if source.kind == "external":
             if not source.connector_id or not source.external_id:
@@ -242,6 +272,7 @@ class DocumentPipeline:
 
     @staticmethod
     def _document(conn, scope: Scope, document_id: str, *, lock: bool = False):
+        """按范围读取文档行，可按需加行锁，未找到时抛 not_found。"""
         query = select(documents).where(
             documents.c.scope == scope_key(scope), documents.c.id == document_id
         )
@@ -254,6 +285,11 @@ class DocumentPipeline:
 
     @staticmethod
     def _request(conn, scope: Scope, key: str, fingerprint: dict):
+        """校验请求键并做幂等判定，返回请求哈希与可重放的既有结果。
+
+        键必须为非空且不含空字符的字符串；指纹序列化后的哈希与既有
+        记录不一致抛 request_conflict，一致则返回首次提交的处理结果。
+        """
         if not isinstance(key, str) or not key.strip() or "\x00" in key:
             raise PipelineError(
                 "invalid_request_key", "A non-empty request key is required"
@@ -282,6 +318,7 @@ class DocumentPipeline:
 
     @staticmethod
     def _submission(row) -> dict:
+        """从请求行提取文档、轮次与状态，构造可重放的提交结果。"""
         return {name: row[name] for name in ("document_id", "attempt_id", "status")}
 
     def submit(
@@ -290,9 +327,15 @@ class DocumentPipeline:
         source: Source,
         title: str,
         overrides: dict | None = None,
-        request_key: str = "",
+        *,
+        request_key: str,
     ) -> dict:
-        """登记提交请求，保存本地原件或远程来源，并返回处理轮次。"""
+        """登记提交请求，保存本地原件或远程来源，并返回处理轮次。
+
+        同内容(哈希、格式与解析配置一致)的重复提交复用既有轮次:
+        幂等语义以首次提交为准,重复提交携带的新标题不生效;
+        需要更换解析配置时使用 reprocess。
+        """
         raw, fmt, content_hash, external = self._source_input(source)
         fingerprint = {
             "op": "submit",
@@ -320,149 +363,204 @@ class DocumentPipeline:
                     raise PipelineError(
                         "unsupported_format", f"Unsupported document format: {fmt}"
                     )
-            skey = scope_key(scope)
-            candidate = None
-            # 外部同步按来源身份查找文档，普通上传按格式和内容摘要查找。
-            if external:
-                candidate = conn.scalar(
-                    select(documents.c.id).where(
-                        documents.c.scope == skey, documents.c.external_key == external
-                    )
-                )
-            elif source.kind == "upload":
-                candidate = conn.scalar(
-                    select(documents.c.id)
-                    .join(
-                        sources,
-                        and_(
-                            sources.c.document_id == documents.c.id,
-                            sources.c.revision == documents.c.latest_source_revision,
-                        ),
-                    )
-                    .where(
-                        documents.c.scope == skey,
-                        documents.c.external_key.is_(None),
-                        sources.c.kind == "upload",
-                        sources.c.format == fmt,
-                        sources.c.content_hash == content_hash,
-                    )
-                    .order_by(documents.c.id)
-                    .limit(1)
-                )
-            existing = None
-            if candidate is not None:
-                existing = dict(self._document(conn, scope, candidate, lock=True))
-                existing.update(
-                    conn.execute(
-                        select(
-                            attempts.c.status,
-                            attempts.c.effective_config,
-                            attempts.c.resolved_parser,
-                            sources.c.content_hash,
-                            sources.c.format,
-                        )
-                        .join(
-                            sources,
-                            and_(
-                                sources.c.document_id == attempts.c.document_id,
-                                sources.c.revision == attempts.c.source_revision,
-                            ),
-                        )
-                        .where(attempts.c.id == existing["current_attempt"])
-                    )
-                    .mappings()
-                    .one()
-                )
+            existing = self._candidate_document(
+                conn, scope, source, fmt, content_hash, external
+            )
             if (
                 existing
                 and existing["content_hash"] == content_hash
                 and existing["format"] == fmt
             ):
-                document_id = existing["id"]
-                revision = existing["latest_source_revision"]
-                if (
-                    existing["status"] not in {"failed", "cancelled"}
-                    and existing["effective_config"] == dump(config)
-                    and existing["resolved_parser"] == dump(resolved)
-                ):
-                    result = {
-                        "document_id": document_id,
-                        "attempt_id": existing["current_attempt"],
-                        "status": existing["status"],
-                    }
-                else:
-                    conn.execute(
-                        documents.update()
-                        .where(documents.c.id == document_id)
-                        .values(title=title)
-                    )
-                    result = self.workflow.new_attempt(
-                        conn,
-                        document_id,
-                        existing["current_attempt"],
-                        revision,
-                        config,
-                        resolved,
-                    )
-            else:
-                document_id = existing["id"] if existing else uuid4().hex
-                if existing:
-                    conn.execute(
-                        documents.update()
-                        .where(documents.c.id == document_id)
-                        .values(title=title)
-                    )
-                else:
-                    conn.execute(
-                        documents.insert().values(
-                            id=document_id,
-                            scope=skey,
-                            title=title,
-                            external_key=external,
-                        )
-                    )
-                revision = None
-                if raw is not None:
-                    revision = (
-                        existing["latest_source_revision"] if existing else 0
-                    ) + 1
-                    conn.execute(
-                        sources.insert().values(
-                            document_id=document_id,
-                            revision=revision,
-                            kind=source.kind,
-                            format=fmt,
-                            data=raw,
-                            content_hash=content_hash,
-                        )
-                    )
-                remote = (
-                    {"kind": source.kind, "url": source.url, "format": fmt}
-                    if revision is None
-                    else None
+                result = self._reuse_or_new_attempt(
+                    conn, existing, title, config, resolved
                 )
-                result = self.workflow.new_attempt(
+            else:
+                result = self._register_new_revision(
                     conn,
-                    document_id,
-                    existing["current_attempt"] if existing else None,
-                    revision,
+                    scope,
+                    existing,
+                    source,
+                    title,
+                    fmt,
+                    raw,
+                    content_hash,
+                    external,
                     config,
                     resolved,
-                    remote,
                 )
             conn.execute(
                 requests.insert().values(
-                    scope=skey, key=request_key, request_hash=digest, **result
+                    scope=scope_key(scope),
+                    key=request_key,
+                    request_hash=digest,
+                    **result,
                 )
             )
             return result
+
+    @staticmethod
+    def _candidate_document(
+        conn,
+        scope: Scope,
+        source: Source,
+        fmt: str,
+        content_hash: str,
+        external: str | None,
+    ) -> dict | None:
+        """查找候选文档并锁定其当前轮次;外部同步按来源身份,上传按内容摘要。"""
+        skey = scope_key(scope)
+        candidate = None
+        if external:
+            candidate = conn.scalar(
+                select(documents.c.id).where(
+                    documents.c.scope == skey, documents.c.external_key == external
+                )
+            )
+        elif source.kind == "upload":
+            candidate = conn.scalar(
+                select(documents.c.id)
+                .join(
+                    sources,
+                    and_(
+                        sources.c.document_id == documents.c.id,
+                        sources.c.revision == documents.c.latest_source_revision,
+                    ),
+                )
+                .where(
+                    documents.c.scope == skey,
+                    documents.c.external_key.is_(None),
+                    sources.c.kind == "upload",
+                    sources.c.format == fmt,
+                    sources.c.content_hash == content_hash,
+                )
+                .order_by(documents.c.id)
+                .limit(1)
+            )
+        existing = None
+        if candidate is not None:
+            existing = dict(DocumentPipeline._document(conn, scope, candidate, lock=True))
+            existing.update(
+                conn.execute(
+                    select(
+                        attempts.c.status,
+                        attempts.c.effective_config,
+                        attempts.c.resolved_parser,
+                        sources.c.content_hash,
+                        sources.c.format,
+                    )
+                    .join(
+                        sources,
+                        and_(
+                            sources.c.document_id == attempts.c.document_id,
+                            sources.c.revision == attempts.c.source_revision,
+                        ),
+                    )
+                    .where(attempts.c.id == existing["current_attempt"])
+                )
+                .mappings()
+                .one()
+            )
+        return existing
+
+    def _reuse_or_new_attempt(
+        self, conn, existing: dict, title: str, config, resolved
+    ) -> dict:
+        """同内容重复提交:轮次健康且配置未变则原样复用(标题以首次为准),
+        否则更新标题并在同 revision 上起新轮次。"""
+        document_id = existing["id"]
+        revision = existing["latest_source_revision"]
+        if (
+            existing["status"] not in {"failed", "cancelled"}
+            and existing["effective_config"] == dump(config)
+            and existing["resolved_parser"] == dump(resolved)
+        ):
+            return {
+                "document_id": document_id,
+                "attempt_id": existing["current_attempt"],
+                "status": existing["status"],
+            }
+        conn.execute(
+            documents.update()
+            .where(documents.c.id == document_id)
+            .values(title=title)
+        )
+        return self.workflow.new_attempt(
+            conn,
+            document_id,
+            existing["current_attempt"],
+            revision,
+            config,
+            resolved,
+        )
+
+    def _register_new_revision(
+        self,
+        conn,
+        scope: Scope,
+        existing: dict | None,
+        source: Source,
+        title: str,
+        fmt: str,
+        raw: bytes | None,
+        content_hash: str,
+        external: str | None,
+        config,
+        resolved,
+    ) -> dict:
+        """无候选或内容已变化:登记/更新文档与来源 revision,并起新轮次。"""
+        document_id = existing["id"] if existing else uuid4().hex
+        if existing:
+            conn.execute(
+                documents.update()
+                .where(documents.c.id == document_id)
+                .values(title=title)
+            )
+        else:
+            conn.execute(
+                documents.insert().values(
+                    id=document_id,
+                    scope=scope_key(scope),
+                    title=title,
+                    external_key=external,
+                )
+            )
+        revision = None
+        if raw is not None:
+            revision = (
+                existing["latest_source_revision"] if existing else 0
+            ) + 1
+            conn.execute(
+                sources.insert().values(
+                    document_id=document_id,
+                    revision=revision,
+                    kind=source.kind,
+                    format=fmt,
+                    data=raw,
+                    content_hash=content_hash,
+                )
+            )
+        remote = (
+            {"kind": source.kind, "url": source.url, "format": fmt}
+            if revision is None
+            else None
+        )
+        return self.workflow.new_attempt(
+            conn,
+            document_id,
+            existing["current_attempt"] if existing else None,
+            revision,
+            config,
+            resolved,
+            remote,
+        )
 
     def reprocess(
         self,
         scope: Scope,
         document_id: str,
         overrides: dict | None = None,
-        request_key: str = "",
+        *,
+        request_key: str,
     ) -> dict:
         """以当前轮次的原件或待下载 URL 为输入，重新解析配置并起新轮次。"""
         with self.store.transaction() as conn:
@@ -514,11 +612,13 @@ class DocumentPipeline:
             return result
 
     def cancel(self, scope: Scope, document_id: str, attempt_id: str) -> dict:
+        """锁定文档后取消指定轮次的在途任务。"""
         with self.store.transaction() as conn:
             document = self._document(conn, scope, document_id, lock=True)
             return self.workflow.cancel_attempt(conn, document, attempt_id)
 
     def set_enabled(self, scope: Scope, document_id: str, enabled: bool) -> None:
+        """锁定文档后更新其是否可被检索的开关。"""
         with self.store.transaction() as conn:
             self._document(conn, scope, document_id, lock=True)
             conn.execute(
@@ -596,42 +696,55 @@ class DocumentPipeline:
             }
 
     def search(self, scope: Scope, query: str, k: int = 10) -> list[dict]:
-        """在关系库中过滤索引候选，按块去重后取可见的前 k 个命中。"""
+        """在关系库中过滤索引候选，按块去重后取可见的前 k 个命中。
+
+        外部索引的候选在只读事务之外先行收集并关闭:外部实现可能自开第二条
+        连接(甚至指向别的库),逐批消费会让本地连接池的读快照被外部延迟
+        长期占用,并发搜索直接触发 PoolTimeout。收集有候选上限,放弃无限
+        早停,换取快照只在可见性映射的短事务内存活。
+        """
         if k <= 0 or not query.strip() or self.index is None:
+            return []
+        if self._default_index is not None and self.index is self._default_index:
+            with self.store.transaction(write=False) as conn:
+                return self._default_index.search(conn, scope, query, k)
+        limit = max(_SEARCH_CANDIDATE_LIMIT, k)
+        collected: list[tuple[str, float]] = []
+        candidates = iter(self.index.candidates(scope, query))
+        try:
+            for batch in batched(candidates, 100):
+                collected.extend(batch)
+                if len(collected) >= limit:
+                    break
+        finally:
+            if close := getattr(candidates, "close", None):
+                close()
+        if not collected:
             return []
         hits: dict[str, dict] = {}
         with self.store.transaction(write=False) as conn:
-            if self._default_index is not None and self.index is self._default_index:
-                return self._default_index.search(conn, scope, query, k)
-            candidates = iter(self.index.candidates(scope, query))
-            try:
-                for batch in batched(candidates, 100):
-                    rows = visible_index_entries(
-                        conn, scope, [entry_id for entry_id, _ in batch]
-                    )
-                    for entry_id, score in batch:
-                        if entry_id not in rows:
-                            continue
-                        chunk_id, parent_id = rows[entry_id]
-                        hits.setdefault(
-                            chunk_id,
-                            {
-                                "chunk_id": chunk_id,
-                                "score": score,
-                                "parent_id": parent_id,
-                            },
-                        )
-                        if len(hits) == k:
-                            break
-                    if len(hits) == k:
-                        break
-            finally:
-                if close := getattr(candidates, "close", None):
-                    close()
-        return sorted(hits.values(), key=lambda hit: (-hit["score"], hit["chunk_id"]))
+            rows = visible_index_entries(conn, scope, [entry_id for entry_id, _ in collected])
+            for entry_id, score in collected:
+                if entry_id not in rows:
+                    continue
+                chunk_id, parent_id = rows[entry_id]
+                hits.setdefault(
+                    chunk_id,
+                    {
+                        "chunk_id": chunk_id,
+                        "score": score,
+                        "parent_id": parent_id,
+                    },
+                )
+        return sorted(hits.values(), key=lambda hit: (-hit["score"], hit["chunk_id"]))[:k]
 
     @staticmethod
     def _visible_chunk(conn, scope, chunk_id):
+        """读取范围内已发布版本中已提交的块，附带文档与原件版本信息。
+
+        引用按块 ID 回读，块所属版本可能已被后续发布替换；块不可见时
+        抛 not_found。
+        """
         # 引用按块 ID 回读，块所属版本可能已被后续发布替换。
         row = (
             conn.execute(
@@ -653,6 +766,7 @@ class DocumentPipeline:
         return row
 
     def read_evidence(self, scope: Scope, chunk_id: str) -> dict:
+        """返回块的正文、来源原件标识与去重后的定位点列表。"""
         with self.store.transaction(write=False) as conn:
             chunk = _read_chunk(self._visible_chunk(conn, scope, chunk_id))
             locators = [
@@ -666,26 +780,56 @@ class DocumentPipeline:
             return {"chunk": chunk, "original": original, "locations": locators}
 
     def read_context(self, scope: Scope, chunk_ids: Iterable[str]) -> dict:
-        """返回命中块和同版本的父块、相邻块，共享上下文按 ID 去重。"""
+        """返回命中块和同版本的父块、相邻块，共享上下文按 ID 去重。
+
+        关联块以一次 IN 查询取回,避免命中块与关联块的逐行往返。
+        """
         with self.store.transaction(write=False) as conn:
             chunks = [
                 self._visible_chunk(conn, scope, chunk_id)
                 for chunk_id in dict.fromkeys(chunk_ids)
             ]
+            related_ids = {
+                related
+                for chunk in chunks
+                for field in ("parent_id", "previous_id", "next_id")
+                if (related := chunk[field])
+            }
+            related = {}
+            if related_ids:
+                rows = conn.execute(
+                    select(
+                        chunks,
+                        generations.c.document_id,
+                        generations.c.source_revision,
+                    )
+                    .join_from(
+                        chunks, generations, generations.c.id == chunks.c.generation
+                    )
+                    .join(documents, documents.c.id == generations.c.document_id)
+                    .where(
+                        chunks.c.id.in_(related_ids),
+                        documents.c.scope == scope_key(scope),
+                        generations.c.published_at.is_not(None),
+                        chunks.c.committed_at.is_not(None),
+                    )
+                ).mappings()
+                related = {row["id"]: dict(row) for row in rows}
             context = {}
             for chunk in chunks:
                 for field in ("parent_id", "previous_id", "next_id"):
                     related_id = chunk[field]
                     if related_id and related_id not in context:
-                        related = self._visible_chunk(conn, scope, related_id)
-                        if related["generation"] == chunk["generation"]:
-                            context[related_id] = _read_chunk(related)
+                        row = related.get(related_id)
+                        if row is not None and row["generation"] == chunk["generation"]:
+                            context[related_id] = _read_chunk(row)
             return {
                 "chunks": [_read_chunk(chunk) for chunk in chunks],
                 "context": context,
             }
 
     def read_original(self, scope: Scope, document_id: str, revision: int) -> dict:
+        """读取文档指定 revision 的原始来源内容，不存在时抛 not_found。"""
         with self.store.transaction(write=False) as conn:
             self._document(conn, scope, document_id)
             source = (
@@ -711,6 +855,7 @@ class DocumentPipeline:
     def read_asset(
         self, scope: Scope, document_id: str, generation: str, key: str
     ) -> Asset:
+        """读取已发布版本中的资产并构造 Asset 返回，不存在时抛 not_found。"""
         with self.store.transaction(write=False) as conn:
             self._document(conn, scope, document_id)
             row = (
@@ -825,6 +970,8 @@ class DocumentPipeline:
                 (ordered.c.start == 0, ordered.c.body),
                 else_=literal("\n\n").concat(ordered.c.body),
             )
+            # 预算多留 1 个字符:取回后以 len(excerpt) > max_chars 判定是否截断。
+            # 2**31-1 为 PostgreSQL int4 上限,防止超大 max_chars 溢出 left() 的长度参数。
             budget = max_chars + 1
             length = cast(func.least(budget - ordered.c.start, 2**31 - 1), Integer)
             parts = conn.scalars(
@@ -841,6 +988,10 @@ class DocumentPipeline:
 
     @staticmethod
     def _published_version(conn, scope: Scope, document_id: str, generation, *fields):
+        """读取已发布版本行，generation 为 None 时取文档当前活动版本。
+
+        额外字段经 *fields 一并查出；版本不存在或未发布抛 not_found。
+        """
         version = documents.c.active_generation if generation is None else generation
         row = (
             conn.execute(
@@ -862,6 +1013,7 @@ class DocumentPipeline:
 
     @staticmethod
     def _image_ocr(generation: str, *fields):
+        """构造查询指定版本已提交 image_ocr 块的 SELECT，字段经 *fields 定制。"""
         return (
             select(*fields)
             .select_from(chunks_with_assets)
@@ -873,6 +1025,7 @@ class DocumentPipeline:
         )
 
     def _read_version_content(self, conn, scope, document_id, generation):
+        """读取发布版本的核心内容：Markdown、元数据与按序排列的资产清单。"""
         row = self._published_version(
             conn,
             scope,

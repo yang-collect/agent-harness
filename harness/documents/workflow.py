@@ -63,10 +63,12 @@ class DocumentWorkflow:
     def __init__(
         self, store: Store, *, clock: Callable[[], float] | None = None
     ) -> None:
+        """保存存储连接与可选的测试时钟。"""
         self.store = store
         self.clock = clock
 
     def now(self, conn: Connection) -> float:
+        """返回当前时间，注入时钟优先，否则读取数据库的秒级时刻。"""
         if self.clock is not None:
             return self.clock()
         return conn.scalar(
@@ -129,6 +131,7 @@ class DocumentWorkflow:
 
     @staticmethod
     def _stop_tasks(conn, attempt_id):
+        """把轮次下所有未结算任务置为 skipped，并清空租约期限。"""
         conn.execute(
             task_table.update()
             .where(
@@ -212,6 +215,7 @@ class DocumentWorkflow:
         return row
 
     def expired_tasks(self, conn: Connection, now: float):
+        """列出租约已过期的运行中任务，锁定对应文档并跳过已被占用的行。"""
         return (
             conn.execute(
                 select(
@@ -230,6 +234,11 @@ class DocumentWorkflow:
         )
 
     def expired_task(self, conn: Connection, candidate, now: float):
+        """在文档行锁内重读候选任务，返回带配置与阶段的完整行。
+
+        若任务已被续租或结算，不再处于过期运行态，则返回 None 交由
+        调用方跳过。
+        """
         # 用锁定文档后的新快照读取任务，包含刚提交的续租与结算。
         return (
             conn.execute(
@@ -253,6 +262,13 @@ class DocumentWorkflow:
         )
 
     def claim_task(self, conn: Connection, stage: str | None) -> Lease | None:
+        """认领一个到期任务并返回租约对象，无可认领时返回 None。
+
+        先按 next_run_at 锁定候选文档行，跳过被写事务占用的文档，随后
+        读取任务详情；暂存状态无法解析的毒丸任务交由
+        _abandon_unreadable 有限次重排。认领成功后递增投递与租约
+        轮次并设置租约期限，主任务同时把轮次置为 processing。
+        """
         due = (
             select(
                 task_table,
@@ -364,6 +380,7 @@ class DocumentWorkflow:
             )
 
     def renew_lease(self, conn: Connection, lease: Lease) -> None:
+        """校验租约有效后把租约期限延长一个完整租约时长。"""
         row = self.assert_lease(conn, lease, heartbeat=True)
         deadline = self.now(conn) + lease.config["tasks"]["lease_seconds"]
         if row["lease_until"] < deadline:
@@ -377,6 +394,7 @@ class DocumentWorkflow:
             )
 
     def set_phase(self, conn: Connection, lease: Lease, stage: str) -> None:
+        """校验租约后更新轮次的当前处理阶段。"""
         self.assert_lease(conn, lease)
         conn.execute(
             attempts.update()
@@ -387,6 +405,12 @@ class DocumentWorkflow:
     def snapshot_input(
         self, conn: Connection, lease: Lease
     ) -> tuple[Snapshot | None, dict]:
+        """读取任务输入：已落库的原件快照，或待下载的远程来源描述。
+
+        轮次已有 source_revision 时返回对应快照；远程来源轮次返回
+        None 与 remote 描述，由调用方下载后经 bind_snapshot 落库。
+        remote 缺失说明轮次数据损坏，抛 invalid_source。
+        """
         active = self.assert_lease(conn, lease, lock=False)
         resolved = json.loads(active["resolved_parser"] or "null")
         if lease.revision is not None:
@@ -425,6 +449,12 @@ class DocumentWorkflow:
         digest: str,
         resolved: dict,
     ) -> Snapshot:
+        """把远程来源首次下载的内容落库为新 revision，并回写轮次与文档。
+
+        校验租约后分配下一个 revision，插入 sources 行，更新轮次的
+        source_revision 与解析器结论、文档的 latest_source_revision，
+        返回新快照。
+        """
         self.assert_lease(conn, lease)
         revision = conn.scalar(
             select(func.coalesce(func.max(sources.c.revision), 0) + 1).where(
@@ -459,6 +489,7 @@ class DocumentWorkflow:
         return Snapshot(revision, remote["kind"], fmt, raw, remote["url"])
 
     def set_attempt_state(self, conn: Connection, attempt, status, stage, error=None):
+        """更新轮次的状态、阶段与错误信息。"""
         conn.execute(
             attempts.update()
             .where(attempts.c.id == attempt)
@@ -474,6 +505,7 @@ class DocumentWorkflow:
     def settle_task(
         conn: Connection, attempt, key, state, error=None, result_ref=None
     ) -> None:
+        """把任务结算为最终状态，清空租约期限并记录错误与产物引用。"""
         conn.execute(
             task_table.update()
             .where(task_table.c.attempt_id == attempt, task_table.c.key == key)
@@ -488,6 +520,7 @@ class DocumentWorkflow:
     def requeue_task(
         self, conn: Connection, attempt: str, key: str, delay: float, error: dict
     ) -> None:
+        """把任务重排回队列，按退避延迟安排下次运行并记录错误。"""
         conn.execute(
             task_table.update()
             .where(task_table.c.attempt_id == attempt, task_table.c.key == key)
@@ -521,6 +554,11 @@ class DocumentWorkflow:
         return row
 
     def publish(self, conn: Connection, lease: Lease, *, index_ready: bool) -> float:
+        """发布本次认领的版本：切换活动版本、提交块与索引条目并结算主任务。
+
+        被替换的旧版本若仍有未提交的索引条目，先登记退役记录供回收器
+        重复清理外部写入。返回发布时刻。
+        """
         active = self.assert_lease(conn, lease)["active_generation"]
         generation = lease.generation
         now = self.now(conn)

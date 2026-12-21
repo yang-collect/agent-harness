@@ -12,13 +12,20 @@ from threading import Event, Thread
 
 from sqlalchemy import Text, and_, any_, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY, insert
-from sqlalchemy.exc import DataError, DBAPIError, NoResultFound, OperationalError
+from sqlalchemy.exc import DataError, DBAPIError, NoResultFound
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
+from .adapters import (
+    adapter_error,
+    image_ocr_lines,
+    image_text,
+    observation_payload,
+    read_image_ocr,
+)
 from .chunking import fit_chunk, make_chunks
 from .fetch import Download
 from .index import delete_index_generations
-from .markdown_links import link_ranges
+from .markdown_links import code_spans, link_ranges
 from .parsing import (
     EvidenceResolver,
     canonical_format,
@@ -46,15 +53,12 @@ from .schema import (
     tasks as task_table,
 )
 from .store import Store
-from .text import normalize_document_text
 from .types import (
     Adapters,
     Asset,
     Chunk,
     Index,
     IndexItem,
-    Observation,
-    OcrLine,
     Parser,
     PipelineError,
     Snapshot,
@@ -68,51 +72,33 @@ _URL = re.compile(r"<https?://[^<>\n]++>|(?:https?://|asset://)\S++")
 _WORD = re.compile(r"\w")
 # 外部索引退役记录的保留期:保留期内按清理间隔重复删除迟到写入,到期移除记录。
 _RETIRED_INDEX_RETENTION_SECONDS = 24 * 60 * 60
+# 外部索引清理墓碑(未发布版本与失效索引项)的保留期:与退役记录同标准,
+# 保留期内按清理间隔重复外部删除迟到写入,到期移除墓碑行,终止无界的外部调用。
+_TOMBSTONE_RETENTION_SECONDS = 24 * 60 * 60
+# 增值任务为每个块生成的问题数上限:规划与去重两处必须使用同一上限。
+_QUESTIONS_PER_CHUNK = 3
+# 增值任务按固定条数分批请求模型。
+_ENRICHMENT_BATCH_SIZE = 20
+# 心跳间隔上限(秒):取租约时长的三分之一与该上限的较小值。
+_HEARTBEAT_MAX_INTERVAL_SECONDS = 20
+# 回收器单轮处理的墓碑版本与索引项批量。
+_CLEANUP_GENERATION_LIMIT = 100
+_CLEANUP_INDEX_ITEM_LIMIT = 500
+# 回收器的推进间隔与失败退避间隔(秒)。
+_CLEANUP_RETRY_SECONDS = 300
+_CLEANUP_FAILURE_RETRY_SECONDS = 10
 # 渲染扫描页封顶 2400px,PNG 上界远低于此值;单独放宽限额,
 # 避免调小的原件限额把高分辨率扫描页整篇判为 source_too_large。
 _GENERATED_ASSET_BYTES = 64 * 1024 * 1024
 
 
-def _error(error: Exception, stage: str) -> PipelineError:
-    if isinstance(error, PipelineError):
-        return error
-    status = getattr(error, "status_code", getattr(error, "code", None))
-    if status is None and (response := getattr(error, "response", None)) is not None:
-        status = getattr(response, "status_code", None)
-    retryable = isinstance(
-        error, (TimeoutError, ConnectionError, OperationalError, PoolTimeout)
-    ) or (isinstance(status, int) and (status == 429 or 500 <= status < 600))
-    if not retryable:
-        retryable = any(
-            cls.__name__
-            in {
-                "TimeoutException",
-                "ConnectError",
-                "NetworkError",
-                "ReadTimeout",
-                "APIConnectionError",
-            }
-            for cls in type(error).__mro__
-        )
-    if retryable:
-        return PipelineError(
-            "temporary_failure",
-            "An adapter is temporarily unavailable",
-            retryable=True,
-            stage=stage,
-        )
-    return PipelineError(
-        f"{stage}_failed",
-        f"An adapter failed during {stage} ({type(error).__name__})",
-        stage=stage,
-    )
-
-
 def _chunk_id(generation: str, kind: str, seq: int) -> str:
+    """以版本 ID、块类型与类型内序号拼接块 ID，序号补零保持排序稳定。"""
     return f"{generation}/{kind}/{seq:010}"
 
 
 def _as_chunk(row) -> dict:
+    """把块的数据库行转为对外字典，合并 span 并反序列化 JSON 列。"""
     return {
         "id": row["id"],
         "kind": row["kind"],
@@ -126,8 +112,17 @@ def _as_chunk(row) -> dict:
 
 
 def _has_text(body: str) -> bool:
+    """判断剔除链接、裸 URL 与码段后的正文是否还含有文字。
+
+    先汇总链接与码段的位置区间，再逐段检查区间之外的剩余文字是否
+    出现单词字符；纯代码块或纯链接返回 False，避免被送入增值任务
+    浪费模型调用。
+    """
+    # 与 schema.has_text 列注释一致:剔除链接、裸 URL 与码段后再判断是否有正文,
+    # 避免纯代码块被送入增值任务浪费模型调用。
+    excluded = sorted([*link_ranges(body), *code_spans(body)])
     start = 0
-    for lo, hi in link_ranges(body):
+    for lo, hi in excluded:
         if lo > start and _WORD.search(_URL.sub("", body[start:lo])):
             return True
         start = max(start, hi)
@@ -147,6 +142,7 @@ class Worker:
         fetch: Callable[[str], Download],
         max_source_bytes: int,
     ) -> None:
+        """保存流水线注入的协作组件与运行参数。"""
         self.workflow = workflow
         self.store = store
         self.index = index
@@ -158,6 +154,12 @@ class Worker:
         self._next_cleanup = 0.0
 
     def _reap_expired(self) -> None:
+        """收割租约到期的任务，把过期按可重试错误重排或结算失败。
+
+        在文档行锁保护下先列出过期任务，再逐一以锁定后的新快照复核：
+        轮次配置无法解析时直接结算失败，否则把 lease_expired 错误交给
+        _retry_or_fail 决定重排或终止。
+        """
         with self.store.transaction() as conn:
             now = self.workflow.now(conn)
             expired = self.workflow.expired_tasks(conn, now)
@@ -201,12 +203,20 @@ class Worker:
                 )
 
     def _claim(self, stage: str | None) -> Lease | None:
+        """先收割过期租约，再认领一个到期任务，无可认领时返回 None。"""
         self._reap_expired()
         with self.store.transaction() as conn:
             return self.workflow.claim_task(conn, stage)
 
     def _heartbeat(self, lease: Lease, stopped: Event) -> None:
-        interval = min(20, lease.config["tasks"]["lease_seconds"] / 3)
+        """在后台线程按固定间隔续租，任务结束或租约丢失时退出。
+
+        续租间隔取租约时长的三分之一与心跳上限的较小值；数据库瞬时
+        故障记录后继续重试，租约被他人接走则立即返回。
+        """
+        interval = min(
+            _HEARTBEAT_MAX_INTERVAL_SECONDS, lease.config["tasks"]["lease_seconds"] / 3
+        )
         while not stopped.wait(interval):
             try:
                 with self.store.transaction() as conn:
@@ -220,6 +230,12 @@ class Worker:
                 _LOGGER.exception("Failed to renew document task lease")
 
     def run_once(self, stage: str | None = None) -> bool:
+        """认领并处理一个到期任务，返回是否实际处理了任务。
+
+        stage 可限定只处理某个阶段；认领成功后启动心跳线程，按阶段
+        分派到 _main、_image 或 _enrich，租约丢失只记日志，其余异常
+        经 _fail 结算。无论是否认领到任务都会尝试触发回收。
+        """
         if stage not in {None, "main", "images", "enrichment"}:
             raise ValueError("stage must be main, images, or enrichment")
         lease = self._claim(stage)
@@ -251,6 +267,7 @@ class Worker:
         return True
 
     def _phase(self, lease: Lease, stage: str) -> None:
+        """在校验租约后更新轮次的当前处理阶段。"""
         with self.store.transaction() as conn:
             self.workflow.set_phase(conn, lease, stage)
 
@@ -284,9 +301,15 @@ class Worker:
         return snapshot, resolved
 
     def _fits(self, text: str) -> bool:
+        """判断文本的 token 数是否不超过索引适配器的输入上限。"""
         return self.index.count_tokens(text) <= self.index.max_tokens
 
     def _index_enabled(self, lease: Lease) -> bool:
+        """读取索引开关，启用时校验适配器能力完整，否则拒绝该配置。
+
+        要求适配器实现全部索引方法且 max_tokens 为正整数；校验通过
+        返回 enabled，否则抛 invalid_config。
+        """
         enabled = lease.config["index"]["enabled"]
         if enabled and (
             self.index is None
@@ -312,6 +335,14 @@ class Worker:
         return enabled
 
     def _main(self, lease: Lease) -> None:
+        """主阶段流水线：解析原件、切块、写库并发布，最后安排后续任务。
+
+        流程为复用或下载原件并绑定快照；用钉住的解析器解析并规范化；
+        按配置切块，为启用索引的文本块拆出索引正文；在一个事务内写入
+        版本、块与资产并暂存索引条目，事务外逐批写外部索引；最后在
+        发布事务内切换活动版本，再按有无图片资产登记 images 任务或
+        直接规划增值任务。
+        """
         snapshot, resolved = self._snapshot(lease)
         if not snapshot.data:
             raise PipelineError("empty_document", "Source is empty")
@@ -366,6 +397,8 @@ class Worker:
                 seq = counts[piece.kind]
                 counts[piece.kind] += 1
                 chunk_id = _chunk_id(generation, piece.kind, seq)
+                # parent 以 chunks 列表下标回指(即 piece.parent),而非 kind 内
+                # 的 seq:文本块被 fit_chunk 拆成多行后,seq 与列表下标已分离。
                 if piece.kind == "parent":
                     parents[offset] = chunk_id
                 body = parsed.markdown[slice(*piece.span)]
@@ -467,6 +500,7 @@ class Worker:
 
     @staticmethod
     def _insert_chunks(conn, rows: list[dict]) -> None:
+        """批量插入块行，行数据未携带任务归属时以 None 补齐归属字段。"""
         if rows:
             conn.execute(
                 chunk_table.insert(),
@@ -475,6 +509,7 @@ class Worker:
 
     @staticmethod
     def _stage_items(conn, lease: Lease, items: list[IndexItem]) -> None:
+        """把待写外部索引的条目标识连同当前任务归属暂存入库。"""
         if items:
             conn.execute(
                 index_items.insert().values(
@@ -495,6 +530,8 @@ class Worker:
         self.index.check_quota(lease.scope, items)
         size = lease.config["index"]["batch_size"]
         for i in range(0, len(items), size):
+            # 外部索引写入在事务外且较慢,每批之前确认租约仍有效:
+            # 失去租约就停止后续批次,避免已让位的投递继续写索引。
             with self.store.transaction(write=False) as conn:
                 self.workflow.assert_lease(conn, lease, lock=False)
             batch = items[i : i + size]
@@ -507,6 +544,13 @@ class Worker:
     def _retry_or_fail(
         self, conn, attempt, key, stage, deliveries, config, generation, error
     ) -> None:
+        """按错误可重试性与投递次数决定重排任务或结算失败。
+
+        可重试且未超出投递上限时按退避间隔重排，主任务同时把轮次置回
+        processing 并记录出错阶段；否则结算为 failed，图片任务先尝试
+        把已保存的产物恢复为可读块，恢复失败才把错误改记为
+        image_recovery_failed。
+        """
         task = config["tasks"]
         if error["retryable"] and deliveries < task["max_deliveries"]:
             delays = task["retry_delay_seconds"]
@@ -520,6 +564,9 @@ class Worker:
             result = None
             if stage == "images":
                 try:
+                    # 用 savepoint 包住恢复:恢复失败只回滚恢复写入,外层事务
+                    # 仍能把任务结算为 failed;但 DataError 已使连接失效时无法
+                    # 回滚续跑,只能整体重抛。
                     with conn.begin_nested():
                         self._recover_image(
                             conn, attempt, key, generation, config["image"], error
@@ -545,11 +592,17 @@ class Worker:
                 self._advance(conn, attempt, stage, generation, config)
 
     def _fail(self, lease: Lease, error: Exception) -> None:
+        """把任务执行中的异常结算入库，租约已丢失则放弃结算。
+
+        校验租约并读取任务行，把异常转换为阶段错误后交给
+        _retry_or_fail；非 PipelineError 的异常额外记录警告，便于
+        排查编程缺陷。
+        """
         try:
             with self.store.transaction() as conn:
                 row = self.workflow.assert_lease(conn, lease)
                 stage = row["stage"] if lease.stage == "main" else lease.stage
-                problem = _error(error, stage).as_dict(stage)
+                problem = adapter_error(error, stage).as_dict(stage)
                 self._retry_or_fail(
                     conn,
                     lease.attempt,
@@ -575,6 +628,11 @@ class Worker:
             )
 
     def _advance(self, conn, attempt, stage, generation, config) -> None:
+        """阶段内任务全部结算（失败也计入）后推进轮次状态。
+
+        仍有未结算任务时直接返回；images 阶段转入增值任务规划，
+        enrichment 阶段把轮次置为 completed。
+        """
         # 当前阶段所有任务都结算后推进，任务失败也计入结算。
         pending = conn.scalar(
             select(
@@ -597,6 +655,13 @@ class Worker:
     def _plan_enrichment(
         self, conn, attempt: str, generation: str, config: dict
     ) -> None:
+        """按增值配置为已提交块登记 summary、wiki、questions、graph 任务。
+
+        候选只取已提交且有正文的 text 与 image_ocr 块；questions 依赖
+        外部索引，未启用时跳过，并按固定批量分组；适配器缺失的能力
+        登记空 payload 的占位任务，运行期快速失败留痕。登记完成后按
+        有无任务把轮次置为 finalizing 或 completed。
+        """
         settings = config["enrichment"]
         tasks = []
         if any(settings.values()):
@@ -620,22 +685,39 @@ class Worker:
                 (row["id"], row["kind"], row["index_ready"]) for row in rows
             ]
             ids = [item[0] for item in eligible]
+            wanted: list[tuple[str, list[str]]] = []
             if ids and settings["summary"]:
-                tasks.append(("summary", ids))
+                wanted.append(("summary", ids))
             if ids and settings["wiki"]:
-                tasks.append(("wiki", ids))
+                wanted.append(("wiki", ids))
+            # 问题以派生索引条目入库,依赖索引适配器;未启用索引时在规划期跳过,
+            # 避免登记运行期必败的任务。
             if settings["questions"] and config["index"]["enabled"]:
                 targets = [
                     chunk_id
                     for chunk_id, kind, ready in eligible
                     if kind == "text" and ready
                 ]
-                tasks.extend(
-                    (f"questions/{i // 20}", targets[i : i + 20])
-                    for i in range(0, len(targets), 20)
+                wanted.extend(
+                    (
+                        f"questions/{i // _ENRICHMENT_BATCH_SIZE}",
+                        targets[i : i + _ENRICHMENT_BATCH_SIZE],
+                    )
+                    for i in range(0, len(targets), _ENRICHMENT_BATCH_SIZE)
                 )
             if settings["graph"]:
-                tasks.extend((f"graph/{chunk_id}", [chunk_id]) for chunk_id in ids)
+                wanted.extend((f"graph/{chunk_id}", [chunk_id]) for chunk_id in ids)
+            # 适配器缺失(如未配置 --document-model)的能力不逐块生成必败任务,
+            # 只登记一个空 payload 的占位任务(每 kind 去重):认领后在 _enrich
+            # 处以 adapter_unavailable(不可重试)快速结算为 failed,在任务统计
+            # 中显式留痕而非静默缺失;配置缺口另由启动期警告暴露。
+            for key, payload in wanted:
+                kind = key.split("/", 1)[0]
+                if getattr(self.adapters, kind, None) is None:
+                    if all(existing.split("/", 1)[0] != kind for existing, _ in tasks):
+                        tasks.append((kind, []))
+                else:
+                    tasks.append((key, payload))
         if tasks:
             now = self.workflow.now(conn)
             conn.execute(
@@ -656,6 +738,12 @@ class Worker:
     def _finish(
         self, conn, lease, generation, state, output, error=None, *, publish_items=True
     ):
+        """记录任务产物、提交暂存索引条目并结算任务，随后推进轮次。
+
+        output 非空时写入 task_outputs；publish_items 为真时把本次
+        租约暂存的索引条目标记为已提交，有提交则同步置版本的
+        index_ready；最后结算任务并检查阶段是否全部完成。
+        """
         self.workflow.published_input(conn, lease)
         if output is not None:
             conn.execute(
@@ -692,6 +780,7 @@ class Worker:
     def _derived_items(
         self, lease: Lease, generation: str, chunk_id: str, text: str, tag: str
     ) -> list[IndexItem]:
+        """把衍生文本按索引上限切块，生成指回源块的派生索引条目。"""
         pieces = fit_chunk(text, Chunk((0, len(text))), lease.title, self._fits)
         return [
             IndexItem(
@@ -717,7 +806,7 @@ class Worker:
                 )
             value = {"state": "succeeded", "value": transform(function())}
         except Exception as error:
-            problem = _error(error, "images").as_dict("images")
+            problem = adapter_error(error, "images").as_dict("images")
             if not isinstance(error, PipelineError):
                 # 编程错误类异常与适配器故障分开留痕，便于定位代码缺陷。
                 _LOGGER.warning(
@@ -731,6 +820,8 @@ class Worker:
                 "error": problem,
             }
         results[action] = value
+        # 只持久化终态结果:可重试的失败不落库,留给下一次投递重试;
+        # 成功与不可重试失败落库,后续投递直接复用,不会重跑该动作。
         if value["state"] == "succeeded" or not value["error"]["retryable"]:
             with self.store.transaction() as conn:
                 self.workflow.published_input(conn, lease)
@@ -746,6 +837,7 @@ class Worker:
                 )
 
     def _image(self, lease: Lease) -> None:
+        """加载图片任务的资产与已保存动作，交由 _process_image 处理。"""
         with self.store.transaction(write=False) as conn:
             generation = self.workflow.published_input(conn, lease, lock=False)["id"]
             row = (
@@ -770,6 +862,7 @@ class Worker:
 
     @staticmethod
     def _saved_actions(conn, attempt, key) -> dict:
+        """读取该图片任务已持久化的动作结果，按动作名返回反序列化字典。"""
         return {
             row["action"]: json.loads(row["value"])
             for row in conn.execute(
@@ -803,7 +896,7 @@ class Worker:
         )
         actions = self._saved_actions(conn, attempt, key)
         locations = json.loads(asset["location"])
-        ocr, ocr_evidence = _read_image_ocr(actions, asset["key"], locations)
+        ocr, ocr_evidence = read_image_ocr(actions, asset["key"], locations)
         observed = actions.get("observe", {}).get("value", {})
         caption = (
             actions.get("caption", {}).get("value", "")
@@ -859,6 +952,7 @@ class Worker:
     def _image_row(
         generation, key, epoch, revision, evidence, chunk_id, kind, body, indexed
     ) -> dict:
+        """构造图片衍生块的入库行，evidence 由引文与位置配对组成。"""
         return {
             "id": chunk_id,
             "generation": generation,
@@ -890,6 +984,12 @@ class Worker:
         }
 
     def _commit_image_rows(self, conn, generation, rows, indexed) -> None:
+        """提交暂存的图片块行，分配各类型连续递增的顺序号并写入提交时间。
+
+        先一次性读取各类型已提交的基数再顺序分配，避免逐行计数；
+        index_ready 与传入的 indexed 取交集，索引写入失败时保留块但
+        不标记为可检索。
+        """
         # 并行图片任务可先暂存，再在文档行锁内分配已提交的顺序号。
         # 顺序号按 (generation, kind) 连续递增:先一次性读取各 kind 已提交的
         # 基数,再顺序分配,避免每行各做一次 COUNT 扫描。
@@ -923,6 +1023,13 @@ class Worker:
             )
 
     def _process_image(self, lease, generation, asset, saved) -> None:
+        """执行图片的观察、描述与 OCR 动作，产出可读块并结算任务。
+
+        smartocr 策略先做一次视觉观察再决定是否 OCR，扫描页直接 OCR；
+        动作结果优先复用已保存的终态，可重试失败且未超投递上限时抛出
+        留待下次投递。产出写为暂存块并视配置生成派生索引条目，索引
+        写入成功才在结算事务内提交块并发布产物。
+        """
         options = lease.config["image"]
         actions: dict = {}
         outputs: dict[str, str] = {}
@@ -945,7 +1052,7 @@ class Worker:
                     (lambda: self.adapters.observe(asset))
                     if self.adapters.observe
                     else None,
-                    _observation,
+                    observation_payload,
                 )
                 observed = actions["observe"].get("value", {})
             if options["caption"] and observed.get("caption", "").strip():
@@ -955,6 +1062,9 @@ class Worker:
                     observed.get("text_kind"),
                     observed.get("data_visual"),
                 )
+                # 仅观察判定为整段文字(block)或数据图(data_visual)才 OCR,
+                # 「short」标签类不 OCR;观察缺失或无法判读(unknown)时按
+                # ocr_on_unobserved 兜底,避免对普通配图浪费 OCR。
                 should_ocr = text_kind == "block" or data_visual is True
                 unknown = (
                     text_kind not in {"none", "short", "block"} or data_visual is None
@@ -973,7 +1083,7 @@ class Worker:
                 (lambda: self.adapters.caption(asset))
                 if self.adapters.caption
                 else None,
-                _image_text,
+                image_text,
             )
             if caption := actions["caption"].get("value"):
                 outputs["image_caption"] = caption
@@ -989,11 +1099,11 @@ class Worker:
                 else (lambda: recognize(asset))
                 if recognize
                 else None,
-                _image_ocr_lines if recognize_lines else _image_text,
+                image_ocr_lines if recognize_lines else image_text,
             )
         else:
             actions["ocr"] = {"state": "skipped"}
-        ocr, ocr_evidence = _read_image_ocr(actions, asset.key, asset.location)
+        ocr, ocr_evidence = read_image_ocr(actions, asset.key, asset.location)
         if ocr:
             outputs["image_ocr"] = ocr
         errors = [
@@ -1020,7 +1130,7 @@ class Worker:
                         self._derived_items(lease, generation, chunk_id, value, str(i))
                     )
                 except Exception as error:
-                    problem = _error(error, "images")
+                    problem = adapter_error(error, "images")
                     if (
                         problem.retryable
                         and lease.deliveries < lease.config["tasks"]["max_deliveries"]
@@ -1053,7 +1163,7 @@ class Worker:
         except LeaseLost:
             raise
         except Exception as error:
-            problem = _error(error, "images")
+            problem = adapter_error(error, "images")
             if (
                 problem.retryable
                 and lease.deliveries < lease.config["tasks"]["max_deliveries"]
@@ -1090,6 +1200,12 @@ class Worker:
             )
 
     def _enrich(self, lease: Lease) -> None:
+        """按任务类型执行增值适配器，保存产物并结算任务成功。
+
+        payload 引用的块缺失时按失去租约处理，留给收割重排；questions
+        校验模型输出为每块的字符串列表，去重限量后生成派生索引条目；
+        summary、wiki 与 graph 的结果写入 task_outputs。
+        """
         kind = lease.key.split("/", 1)[0]
         fn = getattr(self.adapters, kind)
         if fn is None:
@@ -1106,6 +1222,9 @@ class Worker:
                 )
             ).mappings()
             by_id = {row["id"]: row for row in rows}
+            # payload 引用的块必须全部属于当前发布版本;缺失说明暂存数据与租约
+            # 已不一致(如暂存被回收)。按失去租约处理,留给过期收割重排,
+            # 不在此结算。
             if set(lease.payload) - by_id.keys():
                 raise LeaseLost
             chunks = [_as_chunk(by_id[chunk_id]) for chunk_id in lease.payload]
@@ -1128,7 +1247,7 @@ class Worker:
             chunk["idempotency_key"] = f"{generation}/{lease.key}"
             value = {"graph": fn(chunk), "chunk_id": chunk["id"]}
         else:
-            questions = fn(chunks, 3)
+            questions = fn(chunks, _QUESTIONS_PER_CHUNK)
             value = {}
             for pos, chunk in enumerate(chunks):
                 chunk_id = chunk["id"]
@@ -1140,7 +1259,9 @@ class Worker:
                         "invalid_model_output",
                         "Questions must be a list of strings per chunk",
                     )
-                unique = list(dict.fromkeys(q.strip() for q in values if q.strip()))[:3]
+                unique = list(
+                    dict.fromkeys(q.strip() for q in values if q.strip())
+                )[:_QUESTIONS_PER_CHUNK]
                 for i, question in enumerate(unique):
                     items.extend(
                         self._derived_items(
@@ -1157,23 +1278,40 @@ class Worker:
             self._finish(conn, lease, generation, "succeeded", value)
 
     def _maybe_cleanup(self) -> None:
+        """按最小间隔触发回收，失败只记录异常，不影响任务处理。"""
         now = time.monotonic()
         if now < self._next_cleanup:
             return
-        self._next_cleanup = now + 10
+        self._next_cleanup = now + _CLEANUP_FAILURE_RETRY_SECONDS
         try:
             self.cleanup()
         except Exception:
             _LOGGER.exception("Failed to clean staged document results")
 
     def cleanup(self) -> None:
+        """执行一轮回收，清理退役索引、未发布版本与失效的暂存产物。"""
         self._cleanup_retired_index()
+        now, generations, entries = self._stale_candidates()
+        persistent_tombstone = (
+            self.index is not None and self.index.external_state
+        )
+        for generation, tombstoned_at in generations:
+            self._cleanup_generation(
+                now, generation, tombstoned_at, persistent_tombstone
+            )
+        self._cleanup_index_entries(now, entries, persistent_tombstone)
+        self._cleanup_staged_chunks()
+
+    def _stale_candidates(self) -> tuple[float, list, list]:
+        """收集待回收的未发布代与失效索引项;裸只读连接,不含写事务。"""
         with self.store.connection() as conn:
             now = self.workflow.now(conn)
             # 租约过期先由认领流程在文档行锁内结算。回收器只处理已失效的认领，
             # 避免把正在提交事务的发布产物判为过期暂存。
-            generations = conn.scalars(
-                select(generation_table.c.id)
+            generations = conn.execute(
+                select(
+                    generation_table.c.id, generation_table.c.tombstoned_at
+                )
                 .join(
                     task_table,
                     and_(
@@ -1190,10 +1328,10 @@ class Worker:
                     ),
                 )
                 .order_by(generation_table.c.cleanup_at, generation_table.c.id)
-                .limit(100)
+                .limit(_CLEANUP_GENERATION_LIMIT)
             ).all()
-            entries = conn.scalars(
-                select(index_items.c.id)
+            entries = conn.execute(
+                select(index_items.c.id, index_items.c.tombstoned_at)
                 .join(generation_table)
                 .join(
                     task_table,
@@ -1218,55 +1356,110 @@ class Worker:
                     ),
                 )
                 .order_by(index_items.c.cleanup_at, index_items.c.id)
-                .limit(500)
+                .limit(_CLEANUP_INDEX_ITEM_LIMIT)
             ).all()
-        persistent_tombstone = (
-            self.index is not None and self.index.external_state
-        )
+        return now, generations, entries
+
+    def _cleanup_generation(
+        self, now: float, generation: str, tombstoned_at, persistent_tombstone: bool
+    ) -> None:
+        """回收未发布版本：先删外部索引，再清理库内块、资产与版本行。
+
+        外部删除失败时本轮跳过，留下次重试；无持久墓碑或保留期已过时
+        直接删除版本行，否则清空大字段并保留墓碑行，供后续重复删除
+        迟到的外部写入。
+        """
         # 外部索引可能在首次清理之后收到迟到写入，保留标记供后续再次删除。
-        for generation in generations:
-            if self.index is not None:
-                try:
-                    self.index.delete_generation(generation)
-                except Exception:
-                    _LOGGER.exception(
-                        "Index cleanup failed for unpublished generation %s", generation
-                    )
-                    continue
-            with self.store.transaction() as conn:
-                delete_index_generations(conn, [generation])
-                conn.execute(
-                    chunk_table.delete().where(chunk_table.c.generation == generation)
+        if self.index is not None:
+            try:
+                self.index.delete_generation(generation)
+            except Exception:
+                _LOGGER.exception(
+                    "Index cleanup failed for unpublished generation %s", generation
                 )
+                return
+        with self.store.transaction() as conn:
+            delete_index_generations(conn, [generation])
+            conn.execute(
+                chunk_table.delete().where(chunk_table.c.generation == generation)
+            )
+            conn.execute(
+                asset_table.delete().where(asset_table.c.generation == generation)
+            )
+            if not persistent_tombstone:
                 conn.execute(
-                    asset_table.delete().where(asset_table.c.generation == generation)
+                    generation_table.delete().where(
+                        generation_table.c.id == generation
+                    )
                 )
-                if persistent_tombstone:
-                    conn.execute(
-                        generation_table.update()
-                        .where(generation_table.c.id == generation)
-                        .values(markdown="", metadata="{}", cleanup_at=now + 300)
+            elif (
+                tombstoned_at is not None
+                and now >= tombstoned_at + _TOMBSTONE_RETENTION_SECONDS
+            ):
+                # 保留期已过:迟到写入窗口早已结束,移除墓碑行终止外部删除循环。
+                conn.execute(
+                    generation_table.delete().where(
+                        generation_table.c.id == generation
                     )
-                else:
-                    conn.execute(
-                        generation_table.delete().where(
-                            generation_table.c.id == generation
-                        )
+                )
+            else:
+                conn.execute(
+                    generation_table.update()
+                    .where(generation_table.c.id == generation)
+                    .values(
+                        markdown="",
+                        metadata="{}",
+                        cleanup_at=now + _CLEANUP_RETRY_SECONDS,
+                        # 首次落墓碑时登记时刻;之后保持原值,保留期从首次起算。
+                        tombstoned_at=(
+                            tombstoned_at if tombstoned_at is not None else now
+                        ),
                     )
-        if entries:
-            if self.index is not None:
-                self.index.delete(entries)
-            with self.store.transaction() as conn:
-                if persistent_tombstone:
-                    conn.execute(
-                        index_items.update()
-                        .where(index_items.c.id.in_(entries))
-                        .values(cleanup_at=now + 300)
+                )
+
+    def _cleanup_index_entries(
+        self, now: float, entries: list, persistent_tombstone: bool
+    ) -> None:
+        """回收失效索引项：先外部删除，再按墓碑策略清理库内记录。
+
+        保留期已过的条目直接删除；其余条目在无持久墓碑时删除，否则
+        保留并顺延下次清理时间，重复删除迟到的外部写入。
+        """
+        if not entries:
+            return
+        if self.index is not None:
+            self.index.delete([entry for entry, _ in entries])
+        with self.store.transaction() as conn:
+            expired = {
+                entry
+                for entry, tombstoned_at in entries
+                if tombstoned_at is not None
+                and now >= tombstoned_at + _TOMBSTONE_RETENTION_SECONDS
+            }
+            surviving = [entry for entry, _ in entries if entry not in expired]
+            if expired:
+                conn.execute(
+                    index_items.delete().where(index_items.c.id.in_(expired))
+                )
+            if not persistent_tombstone:
+                conn.execute(
+                    index_items.delete().where(index_items.c.id.in_(surviving))
+                )
+            elif surviving:
+                conn.execute(
+                    index_items.update()
+                    .where(index_items.c.id.in_(surviving))
+                    .values(
+                        cleanup_at=now + _CLEANUP_RETRY_SECONDS,
+                        # 首次落墓碑时登记时刻;之后保持原值,保留期从首次起算。
+                        tombstoned_at=func.coalesce(
+                            index_items.c.tombstoned_at, now
+                        ),
                     )
-                else:
-                    conn.execute(
-                        index_items.delete().where(index_items.c.id.in_(entries))
-                    )
+                )
+
+    def _cleanup_staged_chunks(self) -> None:
+        """删除归属任务已不在运行或租约轮次不符的未提交暂存块。"""
         with self.store.transaction() as conn:
             invalid_task = (
                 select(task_table.c.key)
@@ -1295,6 +1488,12 @@ class Worker:
             )
 
     def _cleanup_retired_index(self) -> None:
+        """按保留期重复删除退役版本的外部索引写入，到期移除登记。
+
+        内部索引在锁定登记行后于同一事务内清理；外部索引在事务外
+        逐个删除，成功则顺延下次清理并在保留期后移除登记，失败则按
+        失败退避间隔重排。
+        """
         if self.index is None:
             return
         external = self.index.external_state
@@ -1304,7 +1503,7 @@ class Worker:
                 select(retired)
                 .where(retired.c.next_cleanup_at <= self.workflow.now(conn))
                 .order_by(retired.c.next_cleanup_at, retired.c.generation)
-                .limit(100)
+                .limit(_CLEANUP_GENERATION_LIMIT)
             )
             if not external:
                 generations = conn.scalars(
@@ -1337,7 +1536,8 @@ class Worker:
                     conn.execute(
                         record.values(
                             next_cleanup_at=func.greatest(
-                                retired.c.next_cleanup_at, now + 300
+                                retired.c.next_cleanup_at,
+                                now + _CLEANUP_RETRY_SECONDS,
                             )
                         )
                     )
@@ -1352,78 +1552,6 @@ class Worker:
                 else:
                     conn.execute(
                         record.where(retired.c.next_cleanup_at == scheduled).values(
-                            next_cleanup_at=now + 10
+                            next_cleanup_at=now + _CLEANUP_FAILURE_RETRY_SECONDS
                         )
                     )
-
-
-def _image_text(value) -> str:
-    if not isinstance(value, str):
-        raise PipelineError(
-            "invalid_model_output", "Image recognition must return text"
-        )
-    return normalize_document_text(value.strip())
-
-
-def _image_ocr_lines(lines) -> list[dict]:
-    payload = []
-    for line in lines:
-        if (
-            not isinstance(line, OcrLine)
-            or len(line.region) != 4
-            or not all(type(v) in {float, int} and 0 <= v <= 1 for v in line.region)
-            or line.region[0] >= line.region[2]
-            or line.region[1] >= line.region[3]
-            or line.confidence is not None
-            and (
-                type(line.confidence) not in {float, int}
-                or not 0 <= line.confidence <= 1
-            )
-        ):
-            raise PipelineError("invalid_model_output", "Invalid image OCR line")
-        if text := _image_text(line.text):
-            payload.append(asdict(line) | {"text": text})
-    return payload
-
-
-def _read_image_ocr(actions, key: str, locations) -> tuple[str, list[tuple[str, dict]]]:
-    """从动作结果恢复 OCR 文本，并为每处图片位置构造引用证据。"""
-    value = actions.get("ocr", {}).get("value", "")
-    if isinstance(value, str):
-        return value, [(value, loc) for loc in locations]
-    evidence = []
-    for line in value:
-        x0, y0, x1, y1 = line["region"]
-        for location in locations or [{"type": "image"}]:
-            locator = {**location, "asset": key, "asset_region": line["region"]}
-            if transform := locator.pop("asset_transform", None):
-                # 变换四个角后再求外接矩形，以兼容旋转和翻转的图片。
-                a, b, c, d, e, f = transform
-                corners = [
-                    (a * x + c * y + e, b * x + d * y + f)
-                    for x in (x0, x1)
-                    for y in (y0, y1)
-                ]
-                xs, ys = zip(*corners, strict=True)
-                locator["region"] = [
-                    min(1.0, max(0.0, v)) for v in (min(xs), min(ys), max(xs), max(ys))
-                ]
-                locator["region_kind"] = "ocr_line"
-            elif "region" in locator:
-                locator["region_kind"] = "asset"
-            evidence.append((line["text"], locator))
-    return "\n".join(line["text"] for line in value), evidence
-
-
-def _observation(value) -> dict:
-    if (
-        not isinstance(value, Observation)
-        or not isinstance(value.caption, str)
-        or (
-            value.text_kind not in {None, "none", "short", "block"}
-            or value.data_visual is not None
-            and type(value.data_visual) is not bool
-        )
-    ):
-        raise PipelineError("invalid_model_output", "Invalid visual observation")
-    return asdict(value) | {"caption": normalize_document_text(value.caption)}

@@ -4,14 +4,32 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from psycopg.conninfo import conninfo_to_dict
-from sqlalchemy import Connection, Engine, create_engine, func, inspect, select
+from sqlalchemy import (
+    Connection,
+    Engine,
+    create_engine,
+    func,
+    inspect,
+    select,
+    text,
+)
 from sqlalchemy.schema import CreateIndex, CreateSchema, CreateTable
 
-from .schema import documents, metadata
+from .schema import documents, generations, index_items, metadata
 from .types import Scope, scope_key
 
 
+def _quote_identifier(name: str) -> str:
+    """SQL 标识符安全引用;schema 名在入口已做长度与字符校验。"""
+    return '"' + name.replace('"', '""') + '"'
+
+
 def postgres_engine(dsn: str) -> Engine:
+    """按 DSN 创建文档库的 SQLAlchemy 引擎，连接串缺失时报错。
+
+    连接串交由 libpq 解析以兼容 URI 与关键字形式，池大小固定、
+    借出前预检连接，隔离级别为 READ COMMITTED。
+    """
     if not isinstance(dsn, str) or not dsn.strip():
         raise ValueError("A PostgreSQL connection string is required")
     return create_engine(
@@ -29,9 +47,15 @@ def postgres_engine(dsn: str) -> Engine:
 
 class Store:
     def __init__(self, dsn: str, schema: str) -> None:
+        """校验 schema 名并创建引擎，在咨询锁保护下幂等初始化库表。
+
+        建表建索引均可重复执行，并为既有部署补齐墓碑时刻列；
+        初始化中途失败时释放连接池再抛出。
+        """
         if (
             not isinstance(schema, str)
             or not schema
+            # PostgreSQL 标识符最长 63 字节(NAMEDATALEN-1),按字节而非字符校验。
             or len(schema.encode()) > 63
             or "\x00" in schema
         ):
@@ -50,15 +74,27 @@ class Store:
                     conn.execute(CreateTable(table, if_not_exists=True))
                     for index in table.indexes:
                         conn.execute(CreateIndex(index, if_not_exists=True))
+                # 既有部署的增量迁移:外部索引墓碑的登记时刻列。
+                # CreateTable(if_not_exists) 只补缺失的表,不补已有表的新列,
+                # 因此这里以幂等 DDL 补齐;多进程并发初始化由上方咨询锁串行化。
+                for table in (generations, index_items):
+                    conn.execute(
+                        text(
+                            f"ALTER TABLE IF EXISTS {_quote_identifier(self.schema)}.{_quote_identifier(table.name)} "
+                            "ADD COLUMN IF NOT EXISTS tombstoned_at DOUBLE PRECISION"
+                        )
+                    )
         except BaseException:
             self.close()
             raise
 
     def close(self) -> None:
+        """释放底层连接池。"""
         self.engine.dispose()
 
     @contextmanager
     def connection(self) -> Iterator[Connection]:
+        """从池中借出一条连接，退出时归还。"""
         with self.engine.connect() as conn:
             yield conn
 
@@ -75,6 +111,7 @@ class Store:
 
     @staticmethod
     def _lock(conn: Connection, key: str) -> None:
+        """对给定键加事务级咨询锁，事务结束时自动释放。"""
         conn.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
 
     def lock_scope(self, conn: Connection, key: str) -> None:
@@ -83,6 +120,7 @@ class Store:
 
     @staticmethod
     def lock_document(conn: Connection, scope: Scope, document_id: str) -> None:
+        """对文档元数据行加行锁，串行化同一文档的并发提交。"""
         conn.execute(
             select(documents.c.id)
             .where(documents.c.scope == scope_key(scope), documents.c.id == document_id)

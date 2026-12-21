@@ -17,12 +17,14 @@ class PipelineError(Exception):
         retryable: bool = False,
         stage: str = "submission",
     ) -> None:
+        """记录错误码、消息、是否可重试与出错阶段。"""
         super().__init__(message)
         self.code = code
         self.retryable = retryable
         self.stage = stage
 
     def as_dict(self, stage: str | None = None) -> dict:
+        """转成可序列化字典，传入 stage 时覆盖默认出错阶段。"""
         return {
             "code": self.code,
             "message": str(self),
@@ -39,6 +41,7 @@ class Scope:
     knowledge_base: str
 
     def __post_init__(self) -> None:
+        """校验租户与知识库均为非空白字符串，否则抛出 invalid_scope。"""
         if not all(
             isinstance(value, str) and value.strip()
             for value in (self.tenant, self.knowledge_base)
@@ -174,14 +177,31 @@ class Index(Protocol):
     max_tokens: int
     external_state: bool
 
-    def count_tokens(self, text: str) -> int: ...
-    def check_quota(self, scope: Scope, items: Sequence[IndexItem]) -> None: ...
-    def upsert(self, items: Sequence[IndexItem]) -> None: ...
-    def verify(self, ids: Sequence[str]) -> bool: ...
-    def delete(self, ids: Sequence[str]) -> None: ...
-    def delete_generation(self, generation: str) -> None: ...
+    def count_tokens(self, text: str) -> int:
+        """按实现方的口径统计文本 token 量，供提交前计量。"""
+        ...
+    def check_quota(self, scope: Scope, items: Sequence[IndexItem]) -> None:
+        """检查这批条目是否超出实现方的配额，超额时抛错。"""
+        ...
+    def upsert(self, items: Sequence[IndexItem]) -> None:
+        """把条目写入索引，条目已存在则更新其词项。"""
+        ...
+    def verify(self, ids: Sequence[str]) -> bool:
+        """检查这些条目 ID 是否都已登记在索引中。"""
+        ...
+    def delete(self, ids: Sequence[str]) -> None:
+        """按条目 ID 从索引中删除词项。"""
+        ...
+    def delete_generation(self, generation: str) -> None:
+        """删除指定版本登记的全部索引条目。"""
+        ...
     def candidates(self, scope: Scope, query: str) -> Iterable[tuple[str, float]]:
-        """逐条返回条目 ID 与分数，同分时按其对应的块 ID 升序。"""
+        """逐条返回条目 ID 与分数，同分时按其对应的块 ID 升序。
+
+        实现可能在调用方事务之外自开连接(例如镜像库或独立检索服务),
+        搜索层不会传入或要求复用本地事务连接;候选由搜索层一次性收集
+        并关闭后,才开启本地只读事务做可见性映射。
+        """
 
 
 @dataclass
@@ -216,4 +236,5 @@ def dump(value) -> str:
 
 
 def scope_key(scope: Scope) -> str:
+    """把范围序列化成 JSON 键，作为行数据按租户与知识库划分的依据。"""
     return dump([scope.tenant, scope.knowledge_base])

@@ -4,6 +4,7 @@ import io
 import json
 import threading
 import unittest
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -44,12 +45,12 @@ from harness.documents.config import effective_config
 from harness.documents.index import PostgresIndex
 from harness.documents.parsing import (
     EvidenceResolver,
-    _pdf_needs_ocr,
     builtin_parsers,
     decode,
     normalize,
     pdf_page_kind,
 )
+from harness.documents.pdf_parser import _pdf_needs_ocr
 from harness.documents.schema import (
     attempts,
     chunks,
@@ -109,6 +110,28 @@ def document_client(test, pipeline):
     )
 
 
+def _minimal_png() -> bytes:
+    """构造 1×1 的合法 PNG,使 Office 图片资产测试不依赖任何图像库。"""
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00"))
+        + chunk(b"IEND", b"")
+    )
+
+
 @dataclass(frozen=True)
 class LeaseWorkerFixture:
     dsn: str
@@ -126,6 +149,8 @@ class LeasingPipeline(DocumentPipeline):
 
     def run_once(self):
         lease = self.worker._claim("main")
+        # 先 touch 哨兵文件供测试探测,再永久挂起:模拟 worker 进程中途死亡但
+        # 租约未释放,由外部强杀进程后按宽限超时回收租约。
         self.claim_file.touch()
         if lease is not None:
             threading.Event().wait()
@@ -379,6 +404,71 @@ class ChunkingTests(unittest.TestCase):
         )
         self.assertTrue(locators[0]["partial"])
 
+    def test_html_parser_keeps_merged_cell_tables_as_html(self):
+        parser = next(p for p in builtin_parsers() if p.name == "html")
+        html = (
+            "<html><body><table>"
+            '<tr><th colspan="2">清单</th></tr>'
+            "<tr><td>甲</td><td>乙</td></tr>"
+            "</table></body></html>"
+        )
+        parsed = parser.read(Snapshot(1, "upload", "html", html.encode()))
+        self.assertIn('<th colspan="2">清单</th>', parsed.markdown)
+        self.assertIn("<table>", parsed.markdown)
+        self.assertTrue(
+            any(block.locator.get("table") == 1 for block in parsed.source_blocks)
+        )
+
+    def test_html_parser_renders_regular_tables_as_markdown(self):
+        parser = next(p for p in builtin_parsers() if p.name == "html")
+        html = (
+            "<html><body><table>"
+            "<tr><th>A</th><th>B</th></tr>"
+            "<tr><td>1</td><td>2</td></tr>"
+            "</table></body></html>"
+        )
+        parsed = parser.read(Snapshot(1, "upload", "html", html.encode()))
+        self.assertEqual("| A | B |\n| --- | --- |\n| 1 | 2 |\n\n\n", parsed.markdown)
+        self.assertEqual(
+            [block.locator["row"] for block in parsed.source_blocks], [1, 2]
+        )
+
+    def test_normalize_keeps_markdown_merged_cell_tables_as_html(self):
+        raw = (
+            '<table><tr><td colspan="2">汇总</td></tr>'
+            "<tr><td>甲</td><td>乙</td></tr></table>"
+        )
+        normalized = normalize(
+            Parsed(
+                raw,
+                source_blocks=(
+                    SourceBlock((0, len(raw)), {"type": "md", "line": 1}),
+                ),
+            ),
+            Snapshot(1, "manual", "md", b""),
+            unexpected_fetch,
+            1024,
+        )
+        self.assertIn('<td colspan="2">汇总</td>', normalized.markdown)
+        self.assertIn("<table>", normalized.markdown)
+        self.assertIn("</table>", normalized.markdown)
+
+    def test_math_blocks_are_protected_from_rewrites(self):
+        # $$..$$ 数学区间与代码区间同受保护:伪装表格与图片引用原样保留,
+        # 不触发下载也不被改写,避免破坏 LaTeX 渲染。
+        markdown = (
+            "$$\n"
+            "![公式](https://example.com/equation.png)\n"
+            "| 伪装表格 |\n"
+            "| --- |\n"
+            "| 数据 |\n"
+            "$$"
+        )
+        normalized = normalize(
+            Parsed(markdown), Snapshot(1, "manual", "md", b""), unexpected_fetch, 1024
+        )
+        self.assertEqual(normalized.markdown, markdown)
+
     def test_normalization_leaves_code_examples_intact(self):
         markdown = (
             "~~~md\n![test](asset://unknown)\n<table><tr><td>x</td></tr></table>\n~~~\n"
@@ -390,6 +480,8 @@ class ChunkingTests(unittest.TestCase):
         self.assertEqual(parsed.markdown, markdown)
 
     def test_pdf_thresholds(self):
+        # 钉住复合判定:占比>=0.50 判扫描页;占比>=0.10 且文本不足 10 字符也判
+        # 扫描页(9/10 卡字符下限);(0.09, 0) 证明占比<0.10 时零文本页不触发 OCR。
         for ratio, length, expected in (
             (0.50, 200, "scanned_page"),
             (0.10, 9, "scanned_page"),
@@ -847,7 +939,8 @@ class PipelineTests(unittest.TestCase):
 
         for kind, index, expected_queries in (
             ("postgres", None, 1),
-            ("external", ExternalIndex(), 2),
+            # 候选在只读事务外一次性收集后做单次可见性映射。
+            ("external", ExternalIndex(), 1),
         ):
             with self.subTest(index=kind):
                 options = {"index": index} if index is not None else {}
@@ -939,6 +1032,8 @@ class PipelineTests(unittest.TestCase):
         for jump in (first, second):
             self.assertEqual(jump["locator"]["asset"], "diagram")
             self.assertEqual(jump["locator"]["asset_region"], list(coordinates))
+        # (0.2, 0.3, 0.4, 0.5) 为推导值:OCR 行坐标 (0.25,0.25,0.75,0.75) 经
+        # asset_transform 缩放 0.4、平移 (0.1,0.2) 映射到页面后的结果。
         region = first["locator"]["region"]
         for actual, expected in zip(region, (0.2, 0.3, 0.4, 0.5), strict=True):
             self.assertAlmostEqual(actual, expected)
@@ -1074,6 +1169,9 @@ class PipelineTests(unittest.TestCase):
                 .where(generations.c.id == generation)
                 .values(markdown=padding + markdown + padding)
             )
+            # 行按 span 逆序插入(span_start 随 seq 递减),证明投影按 span 位置
+            # 排序、纯空白行被裁掉,而非按插入顺序;padding 混入四种空白变体,
+            # 😀 验证截断按字符而非字节计数。
             for seq, body in enumerate(("second", padding, "😀first")):
                 conn.execute(
                     chunks.insert().values(
@@ -1393,6 +1491,9 @@ class PipelineTests(unittest.TestCase):
             self.assertIsNone(
                 conn.scalar(select(index_items.c.id).where(index_items.c.id == item.id))
             )
+        # 迟到写入:把已退役条目重新 upsert 回外部索引,验证清理仍能兜底删除。
+        # +299 停在 300 秒重试间隔之内,清理应跳过(条目仍在);再 +1 跨过间隔,
+        # 由 peer worker 重试删除并移除退役记录。
         self.index.upsert([item])
         with patch.object(
             self.index, "delete_generation", side_effect=delete_without_document_lock
@@ -2225,6 +2326,9 @@ class PipelineTests(unittest.TestCase):
             "remote",
         )
         with self.pipeline.store.transaction() as conn:
+            # 手工抹掉 source_revision/resolved_parser 并注入 remote_source,模拟
+            # 「远端轮次已建但快照绑定尚未落库」的残缺数据:重试必须重新解析远程源,
+            # 并把同一 revision 与 parser 版本钉住,而不是当新文档重新绑定。
             conn.execute(
                 attempts.update()
                 .where(attempts.c.id == fresh["attempt_id"])
@@ -2326,6 +2430,8 @@ class PipelineTests(unittest.TestCase):
 
     def test_model_budget_splits_before_ids_and_retains_offsets(self):
         self.index.max_tokens = 4
+        # 文本刻意混入 BMP 之外的码点(😀、𠀀):max_tokens=4 的切块必须落在
+        # 码点边界上,quote 断言证明 𠀀 未被从中间截断。
         result = self.submit("甲😀乙丙丁𠀀戊己庚")
         self.pipeline.run_once("main")
         chunks = self.pipeline.read_generation(self.scope, result["document_id"])[
@@ -2387,8 +2493,12 @@ class PipelineTests(unittest.TestCase):
         first = self.pipeline.submit(self.scope, source, "", request_key="first")
         self.pipeline.run_once("main")
         overrides = {"parser_rules": [{"format": "txt", "parser": "alternative"}]}
-        changed = self.pipeline.submit(self.scope, source, "", overrides, "changed")
-        duplicate = self.pipeline.submit(self.scope, source, "", overrides, "duplicate")
+        changed = self.pipeline.submit(
+            self.scope, source, "", overrides, request_key="changed"
+        )
+        duplicate = self.pipeline.submit(
+            self.scope, source, "", overrides, request_key="duplicate"
+        )
         self.assertEqual(first["document_id"], changed["document_id"])
         self.assertNotEqual(first["attempt_id"], changed["attempt_id"])
         self.assertEqual(changed, duplicate)
@@ -2462,7 +2572,7 @@ class FormatAndHTTPTests(unittest.TestCase):
         document = first["document_id"]
         self.assertTrue(pipeline.run_once("main"))
         generation = pipeline.read_generation(scope, document)["generation"]
-        retry = pipeline.reprocess(scope, document, options, "retry")
+        retry = pipeline.reprocess(scope, document, options, request_key="retry")
         root = Path(self.enterContext(TemporaryDirectory()))
         claim_file = root / "claimed"
         config = LeaseWorkerFixture(getenv("TEST_DOCUMENTS_DSN"), schema, claim_file)
@@ -2617,6 +2727,9 @@ class FormatAndHTTPTests(unittest.TestCase):
                 page = pdf.new_page(width=300, height=400)
                 page.insert_image(page.rect, pixmap=image)
             snapshot = Snapshot(1, "upload", "pdf", pdf.tobytes())
+        # regions 编码续表判定:第 1 页表在页底(y1=0.95>=0.85)、第 2 页表在页顶
+        # (y0=0.04<=0.15)且列域相同,应合并为一表;第 3/4 页 OCR 未返回 bbox,
+        # 无几何信息一律不续表。故 4 张表合并后剩 3 个表头(count==3)。
         regions = ([0.1, 0.8, 0.9, 0.95], [0.1, 0.04, 0.9, 0.2], None, None)
         responses = [
             {
@@ -2698,7 +2811,9 @@ class FormatAndHTTPTests(unittest.TestCase):
         pipeline, _ = postgres_pipeline(self, parsers=[parser])
         scope = Scope("tenant", "handbook")
         snapshot = Source("upload", data, "pdf")
-        doc = pipeline.submit(scope, snapshot, "", options, "hybrid")["document_id"]
+        doc = pipeline.submit(scope, snapshot, "", options, request_key="hybrid")[
+            "document_id"
+        ]
         sizes = []
 
         def respond(url, raw, *_):
@@ -3127,6 +3242,59 @@ class FormatAndHTTPTests(unittest.TestCase):
                 self.assertTrue(
                     any(block.locator["type"] == fmt for block in parsed.source_blocks)
                 )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("docx")
+        and importlib.util.find_spec("openpyxl")
+        and importlib.util.find_spec("pptx"),
+        "documents extra is missing",
+    )
+    def test_corrupt_office_payloads_report_source_invalid(self):
+        # 损坏文件防护分支曾引用未导入的 BadZipFile(触发 NameError),且三个库
+        # 对"合法 ZIP 但缺 OOXML 部件"抛裸 KeyError——两类都必须归为
+        # source_invalid,不能以 NameError/KeyError 冲垮解析管道。
+        parser = next(parser for parser in builtin_parsers() if parser.name == "office")
+        non_zip = b"definitely not a zip archive"
+        plain_zip = io.BytesIO()
+        with zipfile.ZipFile(plain_zip, "w") as archive:
+            archive.writestr("hello.txt", "not an ooxml package")
+        for fmt in ("docx", "xlsx", "pptx"):
+            for label, payload in (
+                ("non-zip", non_zip),
+                ("plain-zip", plain_zip.getvalue()),
+            ):
+                with self.subTest(format=fmt, payload=label):
+                    with self.assertRaises(PipelineError) as raised:
+                        parser.read(Snapshot(1, "upload", fmt, payload))
+                    self.assertEqual(raised.exception.code, "source_invalid")
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("docx") and importlib.util.find_spec("pptx"),
+        "documents extra is missing",
+    )
+    def test_office_pictures_become_assets(self):
+        from docx import Document
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        png = _minimal_png()
+        doc = Document()
+        doc.add_paragraph("正文")
+        doc.add_picture(io.BytesIO(png))
+        presentation = Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[5])
+        slide.shapes.add_picture(io.BytesIO(png), Inches(1), Inches(1))
+        parser = next(p for p in builtin_parsers() if p.name == "office")
+        for fmt, document in (("docx", doc), ("pptx", presentation)):
+            with self.subTest(format=fmt):
+                buffer = io.BytesIO()
+                document.save(buffer)
+                parsed = parser.read(Snapshot(1, "upload", fmt, buffer.getvalue()))
+                self.assertEqual(len(parsed.assets), 1)
+                self.assertTrue(parsed.assets[0].key.startswith("figure-"))
+                self.assertEqual(parsed.assets[0].media_type, "image/png")
+                self.assertEqual(parsed.assets[0].location[0]["type"], fmt)
+                self.assertIn("![Figure](asset://figure-", parsed.markdown)
 
     def test_http_pipeline_search_and_historical_original(self):
         pipeline, _ = postgres_pipeline(

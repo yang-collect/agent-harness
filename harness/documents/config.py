@@ -34,10 +34,17 @@ DEFAULTS = {
 
 
 def _invalid(key: str) -> None:
+    """抛出带配置路径的 invalid_config 错误。"""
     raise PipelineError("invalid_config", f"Invalid configuration at {key}")
 
 
 def _merge(target: dict, overrides: dict, path: str = "") -> None:
+    """把覆盖层逐键合并进默认配置，就地修改 target。
+
+    只允许覆盖默认配置已有的键，嵌套字典递归合并，标量须与默认
+    值类型一致（整数不放宽为浮点）；不合法时按路径抛
+    invalid_config。
+    """
     if not isinstance(overrides, dict):
         _invalid(path or "config")
     for key, value in overrides.items():

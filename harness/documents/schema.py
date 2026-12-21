@@ -106,6 +106,8 @@ generations = Table(
     Column("metadata", Text, nullable=False),
     Column("index_ready", Boolean, nullable=False, server_default=false()),
     Column("published_at", Double),
+    # 外部索引墓碑的登记时刻:保留期内重复外部删除迟到写入,到期移除墓碑行。
+    Column("tombstoned_at", Double),
     Column("cleanup_at", Double, nullable=False, server_default=text("0")),
     ForeignKeyConstraint(
         ["document_id", "source_revision"], ["sources.document_id", "sources.revision"]
@@ -168,6 +170,8 @@ index_items = Table(
     Column("task_key", Text, nullable=False),
     Column("lease_epoch", BigInteger, nullable=False),
     Column("committed", Boolean, nullable=False, server_default=false()),
+    # 外部索引墓碑的登记时刻:保留期内重复外部删除迟到写入,到期移除墓碑行。
+    Column("tombstoned_at", Double),
     Column("cleanup_at", Double, nullable=False, server_default=text("0")),
 )
 

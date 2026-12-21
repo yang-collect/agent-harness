@@ -48,6 +48,19 @@ def code_spans(markdown: str) -> Iterator[tuple[int, int]]:
         yield start, len(markdown)
 
 
+_MATH = re.compile(r"\$\$[\s\S]*?\$\$")
+
+
+def math_spans(markdown: str) -> Iterator[tuple[int, int]]:
+    """产出 $$..$$ 数学区间的码点区间(可跨行)。
+
+    与切块的保护判定同源(INLINE_CODE_PATTERN 的数学分支):规范化中的
+    表格重写与图片引用改写同样不进入数学区间,保证数学块内的类 Markdown
+    结构(如伪装表格、示意图引用)原样保留,不破坏 LaTeX 渲染。
+    """
+    yield from ((match.start(), match.end()) for match in _MATH.finditer(markdown))
+
+
 @dataclass(frozen=True)
 class ImageReference:
     start: int
@@ -60,6 +73,11 @@ class _Delimiters:
     """预先配对行内分隔符，供引用扫描复用位置索引。"""
 
     def __init__(self, markdown: str, start: int, end: int) -> None:
+        """单趟扫描区间内的分隔符，配对括号并登记换行、引号等位置索引。
+
+        方括号与圆括号用栈配对成起止字典；换行清空未配对的括号
+        栈，使链接标签不能跨行；转义叹号位置单独记录供扫描期排除。
+        """
         self.brackets: dict[int, int] = {}
         self.parentheses: dict[int, int] = {}
         self.positions: dict[str, list[int]] = {char: [] for char in "\n>\"'"}
@@ -79,12 +97,15 @@ class _Delimiters:
             elif char in self.positions:
                 self.positions[char].append(offset)
                 if char == "\n":
+                    # 链接/图片标签不许跨行:换行即清空未配对的括号栈。
                     brackets.clear()
                     parentheses.clear()
             elif char == r"\!":
+                # 转义叹号:其后即使紧跟 [ 也不是图片,记录 ! 的位置供扫描期排除。
                 self.escaped_bangs.add(offset + 1)
 
     def next_on_line(self, char: str, start: int, end: int) -> int | None:
+        """返回 start 之后同行内下一个指定字符的位置，没有则返回 None。"""
         positions = self.positions[char]
         index = bisect_right(positions, start)
         if index == len(positions):
@@ -121,6 +142,11 @@ def _bare_end(
     parentheses: dict[int, int],
     cached_ends: dict[int, int],
 ) -> int:
+    """沿裸地址与圆括号路径前进，返回引用目标地址的终点位置。
+
+    每步要么吞一段裸地址字符，要么跳过一对圆括号；已缓存终点
+    的位置直接复用，并把沿途经过的位置回填同一终点。
+    """
     # 后续引用可能走过同一段地址，复用已经确认的终点。
     visited = []
     cursor = start
@@ -152,6 +178,11 @@ def image_references(
 
     @cache
     def reference_end(after: int) -> int | None:
+        """判断目标地址之后能否以右圆括号收尾，返回闭括号后的位置。
+
+        允许地址后先出现一行内的成对引号标题；找不到收尾闭括号
+        时返回 None。
+        """
         title = _HORIZONTAL.match(markdown, after, end).end()
         if title > after and markdown[title : title + 1] in {'"', "'"}:
             title_end = delimiters.next_on_line(markdown[title], title, end)

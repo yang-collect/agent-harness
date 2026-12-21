@@ -9,7 +9,6 @@ from itertools import pairwise
 
 from .markdown_links import (
     INLINE_CODE_PATTERN,
-    code_spans,
     fence_closes,
     fence_marker,
     link_ranges,
@@ -32,6 +31,8 @@ _STRUCTURE = {
     ),
 }
 _ROW = re.compile(r"(?<!\\)\|")
+# 受保护区间(链接/代码/表格行)的强制硬拆上限(码点数):尽量整段保留,超长才拆。
+_PROTECTED_HARD_CAP = 7500
 _TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
 _OVERLAP_BOUNDARIES = (
     re.compile(r"\n\n+"),
@@ -44,6 +45,12 @@ class Structure:
     """预扫描标题、表格和受保护的区间，供切块策略共享。"""
 
     def __init__(self, markdown: str) -> None:
+        """扫描全文，登记标题、结构标记、表格区间与受保护区间。
+
+        受保护区间由行内代码、链接、围栏代码块和表格行合并而成；
+        标题记录级别与文本，编号行、章节行、大写行、分隔线、页脚、
+        换页符与连续空行登记为 markers，供各切块策略选取切分点。
+        """
         self.markdown = markdown
         self.headings: list[tuple[int, int, str]] = []
         self.markers: list[tuple[int, str]] = []
@@ -106,10 +113,12 @@ class Structure:
         )
 
     def inside_protected(self, point: int) -> bool:
+        """判断下标是否落在受保护区间内部，端点不算。"""
         i = bisect_right(self.starts, point) - 1
         return i >= 0 and self.protected[i][0] < point < self.protected[i][1]
 
     def prefix(self, point: int) -> str:
+        """返回包含该下标的表格的表头与分隔行原文，用作续块的上下文前缀。"""
         i = bisect_right(self.table_headers, point) - 1
         if i >= 0:
             start, header, end = self.tables[i]
@@ -121,6 +130,11 @@ class Structure:
 def _ordinary(
     text: str, start: int, end: int, size: int, separators: list[str]
 ) -> Iterator[tuple[int, int]]:
+    """按分隔符层级递归切出不超过 size 的 (起, 止) 区间。
+
+    区间未超长直接产出；否则逐级用分隔符定位切点，对每段以更细
+    的分隔符继续下钻，无分隔符可用时退到硬拆。
+    """
     if end - start <= size:
         if start < end:
             yield start, end
@@ -142,6 +156,7 @@ def _ordinary(
 def _hard_split(
     text: str, start: int, end: int, size: int
 ) -> Iterator[tuple[int, int]]:
+    """无分隔符可用时按 size 强制切分，尽量在最近的换行或空格处断开。"""
     while end - start > size:
         ceiling = start + size
         cut = max(text.rfind("\n", start, ceiling), text.rfind(" ", start, ceiling)) + 1
@@ -161,6 +176,12 @@ def _overlap_start(
     size: int,
     overlap: int,
 ) -> int:
+    """为下一块选取重叠起点，返回回退到的下标，无合适边界时返回块尾。
+
+    在段落、换行、句末三类边界中寻找，要求不早于下限、落在受
+    保护区间之外且到块尾仍有非空白内容；overlap 为 0 时直接
+    返回块尾。
+    """
     if not overlap:
         return end
     lower = max(start + 1, end - overlap, following_end - size)
@@ -186,9 +207,15 @@ def _recursive(
     overlap: int,
     separators: list[str],
 ) -> list[Chunk]:
+    """在区间内累积小区间成块，返回带上下文前缀的 Chunk 列表。
+
+    逐个吸收 units 产出的区间，即将超过 size 时先封块并回退出
+    重叠起点；单个区间自身超长时独立成块。
+    """
     text = structure.markdown
 
     def units():
+        """产出区间内的 (起, 止) 序列，链接、代码和表格行尽量整段保留。"""
         cursor = start
         first = max(0, bisect_right(structure.starts, start) - 1)
         for i in range(first, len(structure.protected)):
@@ -200,8 +227,8 @@ def _recursive(
             lo, hi = max(lo, start), min(hi, end)
             yield from _ordinary(text, cursor, lo, size, separators)
             # 尽量整段保留链接、代码和表格行，特长区间仍需强制拆分。
-            if hi - lo > 7500:
-                yield from _hard_split(text, lo, hi, 7500)
+            if hi - lo > _PROTECTED_HARD_CAP:
+                yield from _hard_split(text, lo, hi, _PROTECTED_HARD_CAP)
             else:
                 yield lo, hi
             cursor = hi
@@ -236,6 +263,12 @@ def _recursive(
 def _heading(
     structure: Structure, size: int, overlap: int, separators: list[str]
 ) -> list[Chunk]:
+    """按标题层级切块，并为每个块登记标题路径。
+
+    主层级取出现次数不低于 3 次的最小层级，否则取最大层级；在
+    不深于主层级的标题处划段递归切块，相邻且共享标题前缀的小块
+    并入前块，避免标题切换处产生过碎的块。
+    """
     counts = Counter(level for _, level, _ in structure.headings)
     main = next(
         (level for level in sorted(counts) if counts[level] >= 3),
@@ -273,6 +306,8 @@ def _heading(
                     if first != second:
                         break
                     prefix.append(first)
+                # 相邻且共享标题前缀的小节并入前块:前块不超过 max(200, size/2)
+                # 且合并后不超 size,避免标题切换处留下过碎的块。
                 if (
                     prefix
                     and previous.span[1] == chunk.span[0]
@@ -292,6 +327,12 @@ def _heading(
 def _heuristic(
     structure: Structure, size: int, overlap: int, separators: list[str]
 ) -> list[Chunk]:
+    """按结构标记切分，返回 Chunk 列表。
+
+    标记间隔超过 size 的段落整段递归细分；其余累积多个标记段，
+    累积长度达到 max(50, size/4) 且总长超过 size 时封块，并回退
+    出重叠起点。
+    """
     points = sorted(
         {0, len(structure.markdown)}
         | {
@@ -325,9 +366,18 @@ def _heuristic(
 
 
 def _candidates(structure: Structure, strategy: str) -> list[str]:
+    """返回按优先级排列的候选策略列表。
+
+    strategy 非 auto 时仅尝试该策略并以 recursive 兜底；auto 依据
+    结构特征挑选：标题数量与行密度双达标才候选 heading，结构标记
+    含 page 或 chapter、或除页脚空行外种类不少于 5 种才候选
+    heuristic，recursive 始终兜底。
+    """
     if strategy != "auto":
         return [strategy, "recursive"] if strategy != "recursive" else ["recursive"]
     result = []
+    # heading 策略需标题数量与行密度双门槛(≥3 个且 >0.5%),避免少量标题或
+    # 超长文档误判;结构标记 ≥5 种(或含 page/chapter)才尝试 heuristic 策略。
     if (
         len(structure.headings) >= 3
         and len(structure.headings) / structure.line_count > 0.005
@@ -340,6 +390,11 @@ def _candidates(structure: Structure, strategy: str) -> list[str]:
 
 
 def _rejection(length: int, size: int, chunks: list[Chunk]) -> str | None:
+    """按启发规则评估切块质量，返回拒绝原因，结果可接受时返回 None。
+
+    依次检查空结果、超长文档只切出一块、短块过多、整体过碎与
+    单块超长五种情况。
+    """
     lengths = [chunk.span[1] - chunk.span[0] for chunk in chunks]
     if not lengths:
         return "empty"
@@ -357,6 +412,10 @@ def _rejection(length: int, size: int, chunks: list[Chunk]) -> str | None:
 def split(
     markdown: str, config: dict, size: int, overlap: int
 ) -> tuple[list[Chunk], SplitTrace]:
+    """切块入口，返回切块列表与策略尝试轨迹。
+
+    separators 含空串会让切分循环无法推进，入口处直接拒绝。
+    """
     # 空 separator 会让 _ordinary 的 while 循环原地踏步死循环,入口显式拒绝。
     if any(not separator for separator in config["separators"]):
         raise ValueError("Chunking separators must be non-empty strings")
@@ -366,6 +425,11 @@ def split(
 def _split(
     structure: Structure, config: dict, size: int, overlap: int
 ) -> tuple[list[Chunk], SplitTrace]:
+    """依次尝试候选策略，返回首个通过质量检查的结果与轨迹。
+
+    recursive 结果直接采纳；其余策略被拒时在轨迹中记录原因并
+    继续尝试下一个候选。
+    """
     markdown = structure.markdown
     trace = SplitTrace(_candidates(structure, config["strategy"]))
     overlap = min(overlap, size // 2)
@@ -434,6 +498,7 @@ def make_chunks(markdown: str, config: dict) -> tuple[list[Chunk], list[SplitTra
 
 
 def index_text(title: str, headings: tuple[str, ...], prefix: str, body: str) -> str:
+    """拼接标题、标题路径、上下文前缀与正文，生成索引用文本。"""
     return (
         (title.strip() + "\n" if title.strip() else "")
         + ("\n".join(headings) + "\n\n" if headings else "")
@@ -445,6 +510,12 @@ def index_text(title: str, headings: tuple[str, ...], prefix: str, body: str) ->
 def fit_chunk(
     markdown: str, chunk: Chunk, title: str, fits: Callable[[str], bool]
 ) -> list[tuple[Chunk, str]]:
+    """为切块适配索引输入预算，返回 (切块, 索引文本) 列表。
+
+    先按优先级逐级裁掉标题路径、上下文前缀直至仅剩正文；仍超限
+    时在预算内二分寻找可容纳的正文前缀逐段输出，单个码点都放
+    不下时抛出 index_input_limit。
+    """
     body = markdown[slice(*chunk.span)]
     # 展示用的路径和表头留在 Chunk 中。预算裁剪仅影响索引请求。
     for headings, prefix, label in (
