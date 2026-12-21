@@ -23,7 +23,13 @@ class PipelineState(TypedDict, total=False):
 
 
 def build_pipeline():
+    """构建顺序流水线图：writer 产出草稿、reviewer 评审，由条件边决定是否继续修订。
+
+    writer 与 reviewer 依次串联，评审后在「通过」或「修改次数达到
+    上限」时终止，返回编译好的图。
+    """
     def writer(state: PipelineState):
+        """流水线起草节点：首轮依据 brief 产出草稿，之后按反馈增量修订并累计轮次。"""
         # 首轮依据 brief 产出草稿，之后按 reviewer 的反馈增量修订。
         draft = state.get("draft")
         if draft is None:
@@ -34,6 +40,9 @@ def build_pipeline():
         }
 
     def reviewer(state: PipelineState):
+        """流水线评审节点：检查草稿是否含「回滚」，给出通过与反馈意见。"""
+        # 演示用确定性脚本：首轮草稿不含「回滚」必被驳回；writer 修订时拼入的
+        # 反馈恰好含该关键词，使第二轮必然通过，循环最多一轮即终止。
         approved = "回滚" in state["draft"]
         return {
             "approved": approved,
@@ -41,6 +50,7 @@ def build_pipeline():
         }
 
     def after_review(state: PipelineState) -> Literal["writer", "__end__"]:
+        """流水线终止条件：评审通过或修改次数用尽即结束，否则回到 writer 修订。"""
         # 通过评审或修改次数用尽即结束，这是流水线的终止条件。
         if state["approved"] or state["revisions"] >= state["max_revisions"]:
             return END
@@ -83,7 +93,13 @@ class AnalysisTask(TypedDict):
 
 
 def build_parallel():
+    """构建并行分发图：按主题并行派发 analyst 分析，最后由 synthesize 汇总。
+
+    dispatch 用 Send 为每个主题发起独立的 analyst 执行，各分支结果经
+    findings 字段上的 or_ reducer 合并后进入汇总，返回编译好的图。
+    """
     def dispatch(state: ParallelState):
+        """并行图入口调度：为每个主题生成 Send 派发 analyst，无主题时直接进入汇总。"""
         # Send 为每个主题单独发起一次 analyst 执行；主题为空时退化为直接汇总。
         return [
             Send(
@@ -94,10 +110,12 @@ def build_parallel():
         ] or ["synthesize"]
 
     def analyst(task: AnalysisTask):
+        """并行分析节点：按主题取 ANALYSIS 的固定结论，写入以任务 ID 为键的 findings。"""
         finding = ANALYSIS.get(task["topic"], "待补充该维度的证据。")
         return {"findings": {task["task_id"]: finding}}
 
     def synthesize(state: ParallelState):
+        """并行图汇总节点：把各主题结果按原顺序拼接到 brief 之后生成 summary。"""
         findings = state.get("findings", {})
         items = [
             f"{topic}：{findings.get(str(index), '结果缺失')}"
@@ -130,9 +148,19 @@ class SupervisorState(TypedDict, total=False):
 
 
 def build_supervisor():
+    """构建主管路由图：supervisor 依据状态决定派发 researcher、reviewer 或结束。
+
+    两个执行节点完成后都回到 supervisor，委派计数达到 max_delegations
+    上限时强制收敛，返回编译好的图。
+    """
     def supervisor(
         state: SupervisorState,
     ) -> Command[Literal["researcher", "reviewer", "__end__"]]:
+        """主管路由节点：依次补齐 proposal 与 review，流程走完或次数用尽即结束。
+
+        无 proposal 派发 researcher，有 proposal 待审派发 reviewer；达到
+        委派上限以 partial 收尾，正常完成标记 complete。
+        """
         action: Literal["researcher", "reviewer"]
         if not state.get("proposal"):
             action = "researcher"
@@ -146,12 +174,14 @@ def build_supervisor():
         return Command(goto=action)
 
     def researcher(state: SupervisorState):
+        """主管图执行节点：产出发布方案 proposal，并把委派计数加一。"""
         return {
             "proposal": f"{state['brief']}。按版本发布，并保留上一版本。",
             "delegations": state.get("delegations", 0) + 1,
         }
 
     def reviewer(state: SupervisorState):
+        """主管图审查节点：对 proposal 出具审查意见，并把委派计数加一。"""
         return {
             "review": f"已审查「{state['proposal']}」。发布前验证旧版本可被重新启用。",
             "delegations": state.get("delegations", 0) + 1,
@@ -192,13 +222,21 @@ class HierarchyState(DomainInput, DomainOutput, total=False):
 
 
 def build_domain_team(domain: str):
+    """构建单个领域的子图：组长分发任务、工人执行、组长验收并上报。
+
+    子图用独立的 input/output schema，只把 reports 暴露给父图；
+    domain 指定本团队负责的领域键。
+    """
     def lead_assign(state: DomainState):
+        """领域子图组长节点：从 assignments 取出本领域的任务写入 task。"""
         return {"task": state["assignments"][domain]}
 
     def worker(state: DomainState):
+        """领域子图工人节点：执行任务并把本领域分析结论写入 finding。"""
         return {"finding": f"{state['task']} → {ANALYSIS[domain]}"}
 
     def lead_accept(state: DomainState):
+        """领域子图组长节点：把 finding 以领域名为键写入 reports 上报父图。"""
         return {"reports": {domain: state["finding"]}}
 
     graph = StateGraph(
@@ -215,7 +253,13 @@ def build_domain_team(domain: str):
 
 
 def build_hierarchy():
+    """构建层级团队图：主管把任务分派给两个领域子图，完成后汇总最终结论。
+
+    api 与 storage 两个编译后的子图作为节点并行执行，用扇入边等待
+    两支团队全部完成后再进入 chief_integrate，返回编译好的图。
+    """
     def chief_assign(state: HierarchyState):
+        """层级图主管分发节点：把 brief 拆解为 api 与 storage 两个领域的任务。"""
         return {
             "assignments": {
                 "api": f"{state['brief']}的调用接口",
@@ -224,6 +268,7 @@ def build_hierarchy():
         }
 
     def chief_integrate(state: HierarchyState):
+        """层级图主管汇总节点：拼接两支团队的报告并补充衔接说明，生成 final。"""
         reports = state["reports"]
         return {
             "final": f"{reports['api']}\n{reports['storage']}\n两组以同一版本 ID 衔接。"
@@ -267,7 +312,13 @@ class PeerState(TypedDict, total=False):
 
 
 def build_peer_collaboration():
+    """构建对等协作图：api 与 storage 通过共享消息列表协商缓存方案。
+
+    route_message 同时挂在 START 与两个对等节点之后统一调度发言
+    顺序，达成一致或消息数达到上限后由 finish 定论，返回编译好的图。
+    """
     def api_peer(state: PeerState):
+        """对等节点 api：首轮发起缓存提案，之后对 storage 的反提案逐条确认。"""
         messages = state["messages"]
         if not messages:
             message = PeerMessage(
@@ -289,6 +340,7 @@ def build_peer_collaboration():
         return {"messages": [*messages, message]}
 
     def storage_peer(state: PeerState):
+        """对等节点 storage：对 api 的最新提案版本号加一并提出反提案。"""
         messages = state["messages"]
         message = PeerMessage(
             sender="storage",
@@ -300,6 +352,11 @@ def build_peer_collaboration():
         return {"messages": [*messages, message]}
 
     def route_message(state: PeerState) -> Literal["api", "storage", "finish"]:
+        """对等图统一调度节点：依据最后一条消息决定下一个发言者或进入定论。
+
+        消息数达到上限或最后一条已被接受时进入 finish；无消息时先由
+        api 发言，否则轮到最后一条消息的接收方回应。
+        """
         # 路由同时挂在 START 与两个对等节点之后，作为所有轮次的统一调度点。
         messages = state["messages"]
         if len(messages) >= state["max_messages"]:
@@ -310,6 +367,7 @@ def build_peer_collaboration():
         return "finish" if last_message["accepted"] else last_message["recipient"]
 
     def finish(state: PeerState):
+        """对等图收尾节点：按最后一条消息是否被接受，把状态定为 consensus 或 unresolved。"""
         messages = state["messages"]
         agreed = bool(messages and messages[-1]["accepted"])
         return {"status": "consensus" if agreed else "unresolved"}
@@ -371,7 +429,13 @@ class CritiqueInput(TypedDict):
 
 
 def build_debate():
+    """构建辩论评审图：各方案 advocate 并行陈述、交叉质疑，最后由 judge 裁定。
+
+    dispatch_proposals 派发陈述，publish 作为屏障等待 proposals 合并
+    完成后再派发两两交叉的 critic 质疑，返回编译好的图。
+    """
     def dispatch_proposals(state: DebateState):
+        """辩论图入口调度：为每个候选方案生成 Send，派发对应 advocate 并行陈述。"""
         return [
             Send(
                 "advocate",
@@ -385,9 +449,11 @@ def build_debate():
         ]
 
     def advocate(task: AdvocateInput):
+        """辩论陈述节点：把自己负责方案的固定内容写入 proposals。"""
         return {"proposals": {task["option"]: PROPOSALS[task["option"]]}}
 
     def publish_proposals(state: DebateState):
+        """辩论交叉调度：为每个方案派发其余方案的 advocate 作质疑者，形成两两交叉的辩论矩阵。"""
         # 对每个方案派发其余所有方案作为质疑者，形成两两交叉的辩论矩阵。
         return [
             Send(
@@ -400,11 +466,16 @@ def build_debate():
         ]
 
     def critic(task: CritiqueInput):
+        """辩论质疑节点：以 target 与 challenger 组合为键，写入针对目标方案的异议。"""
         key = (task["target"], task["challenger"])
         objection = f"{task['challenger']} 的异议：{task['proposal']['tradeoff']}"
         return {"objections": {key: objection}}
 
     def judge(state: DebateState):
+        """辩论裁定节点：只有恰好一个方案满足全部评审标准时宣布胜出，否则待决。
+
+        胜出结论包含方案文本、满足的标准以及针对胜者的全部异议。
+        """
         # criteria 是 proposals.criteria_met 的子集才算合格；
         # 必须恰好有一个合格方案，避免多个候选或零个候选时的模糊结论。
         eligible = [
@@ -417,7 +488,7 @@ def build_debate():
         winner = eligible[0]
         objections = [
             text
-            for (target, _), text in sorted(state["objections"].items())
+            for (target, _), text in sorted(state.get("objections", {}).items())
             if target == winner
         ]
         criteria = "、".join(state["criteria"])
@@ -446,6 +517,11 @@ def build_debate():
 
 
 def main():
+    """解析命令行参数并运行选定的协作模式演示。
+
+    默认运行全部六种模式；传入具体模式名则只运行对应一种，逐个构图、
+    执行并打印最终状态。
+    """
     brief = "设计云端 Prompt 发布方案"
     examples = {
         "pipeline": (build_pipeline, {"brief": brief, "max_revisions": 2}),

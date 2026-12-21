@@ -102,13 +102,13 @@ Resource 使用 `service.name`（默认 `agent-harness`）、`service.version` �
 | `harness.run.finished` | INFO，执行失败为 ERROR | `harness.outcome`、`harness.duration_ms`，可用时加模型调用次数、工具调用次数和用量总计。每段执行发一次。 |
 | `harness.interrupt.raised` | INFO | 中断 ID、类型与可用的工具调用 ID。由实际图中断触发。 |
 | `harness.interrupt.resumed` | INFO | 本次恢复处理的中断 ID 与类型。与同轮挂起事件匹配。 |
-| `harness.approval.decided` | INFO | 中断 ID、工具调用 ID、`harness.approval.decision`（`approve`、`reject`）。决定被接受后发出。 |
+| `harness.approval.decided` | INFO | 中断 ID、工具调用 ID、`harness.approval.decision`（`approve`、`reject`）。决定被接受后发出。**规划中：当前版本尚未实现。** |
 | `harness.limit.blocked` | WARN | `harness.limit.dimension`、`harness.limit.value`、模型的 `langchain.run_id` 或工具调用 ID 与工具名。按实际拦截记录。 |
 | `harness.tool.output_changed` | INFO | 工具调用 ID、裁剪原因、裁剪前后大小和可用的载荷引用。改写内容也随当前 Agent span 的事件保存。 |
 | `harness.step.failed` | WARN，终止级错误为 ERROR | `harness.step.kind`、`error.type`、`harness.reason`、相关载荷引用。日常成功步骤的详细记录在各自 span。 |
 | `harness.telemetry.capture_failed` | WARN | 采集阶段、失败类型、受影响的 `run_id` 或 span ID。内部错误限频记录。 |
 
-`harness.outcome` 使用 `ok`、`error`、`cancelled`、`interrupted`、`blocked`、`rejected`、`incomplete`。实际执行故障设置 OTel Span `ERROR`，正常挂起、审批拒绝、策略限额和主动取消通过 outcome 表达。工具执行失败后 Agent 可以继续，根 span 由整段执行的终止状态决定。耗时优先读 span 起止时间，结束日志的耗时用毫秒。中断等待时间按挂起及恢复事件时间计算。
+`harness.outcome` 使用 `ok`、`error`、`cancelled`、`interrupted`、`blocked`、`rejected`、`incomplete`。实际执行故障设置 OTel Span `ERROR`，正常挂起、审批拒绝、策略限额和主动取消通过 outcome 表达。工具执行失败后 Agent 可以继续，根 span 由整段执行的终止状态决定。耗时优先读 span 起止时间，结束日志的耗时用毫秒。中断等待时间按挂起及恢复事件时间计算。**注意：`rejected` 规划中，当前版本无写入方。**
 
 ```json
 {
@@ -134,8 +134,8 @@ Resource 使用 `service.name`（默认 `agent-harness`）、`service.version` �
 ## 载荷与留存
 
 - 开启 Harness 插桩后，Agent、LLM 和工具的结构化输入输出默认采集。内容先按宿主项目策略脱敏，再写 `langfuse.observation.input` 和 `langfuse.observation.output`。保留消息角色、内容块结构和工具关联 ID。已知凭据字段、认证头等在序列化出口移除，敏感业务字段由工具和部署配置提供脱敏规则。需要限制整个项目内容时由宿主配置仅留元数据，记录 `omitted` 和原因。
-- v1 默认单字段内联上限为 16 KiB，按 UTF-8 序列化后的大小计算。超限时保存有界预览并把脱敏后的完整载荷写入宿主管理的受控对象存储。二进制和附件保存为受控引用及内容类型，Langfuse observation 和日志使用不带凭据的 `ref`。存储身份、访问控制、加密、保留期由部署配置。生产启用默认内容采集时，为超限载荷配置对象存储，并校验 Langfuse 与载荷保留期满足同一排障窗口。
-- 载荷按 `input`、`output`、`before`、`after` 记录 `harness.payload.<part>.status`、可用时的 `size_bytes`、`ref` 和 `reason`。`size_bytes` 是脱敏后、预览截断前的大小，纯文本按 UTF-8 字节数计，结构化内容按序列化字节数计。状态为 `inline`、`externalized`、`truncated`、`omitted` 或 `error`。`externalized` 表示完整脱敏载荷已写入且可通过引用读取。`partial` 单独表示原调用只产出了部分内容。
+- v1 默认单字段内联上限为 16 KiB，按 UTF-8 序列化后的大小计算。超限时保存有界预览并把脱敏后的完整载荷写入宿主管理的受控对象存储。二进制和附件保存为受控引用及内容类型，Langfuse observation 和日志使用不带凭据的 `ref`。存储身份、访问控制、加密、保留期由部署配置。生产启用默认内容采集时，为超限载荷配置对象存储，并校验 Langfuse 与载荷保留期满足同一排障窗口。**注意：外存（受控对象存储与 `ref` 引用）为规划项，当前版本超限载荷以 `truncated` 状态内联有界预览。**
+- 载荷按 `input`、`output`、`before`、`after` 记录 `harness.payload.<part>.status`、可用时的 `size_bytes`、`ref` 和 `reason`。`size_bytes` 是脱敏后、预览截断前的大小，纯文本按 UTF-8 字节数计，结构化内容按序列化字节数计。状态为 `inline`、`externalized`、`truncated`、`omitted` 或 `error`。`externalized` 表示完整脱敏载荷已写入且可通过引用读取。`partial` 单独表示原调用只产出了部分内容。**注意：`externalized`/`omitted` 状态与载荷 `ref` 为规划项，当前版本未实现。**
 - 在执行边界记录真实结束时间，后台处理外存、批量导出和有限重试，存储耗时不计入业务 span。采集队列需限制项数和总字节量。外存写入确认后再发出 `externalized` 和 `ref`，超时或队列满时尽可能随 span 发短预览与 `truncated` 或 `error` 状态。采集失败时保留业务结果，宿主退出时统一 flush。初版发送全部 Harness traces，确保失败和取消执行能看到之前成功的步骤。将来缩减采样时按完整执行决策，并验证失败 trace 和载荷引用仍能配套查询。
 
 ## 落地顺序
