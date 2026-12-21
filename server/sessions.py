@@ -107,14 +107,27 @@ class RunSubscription:
         if self._finished:
             return
         if len(self._events) >= _SUBSCRIPTION_CAPACITY:
-            self.close()
+            # 慢订阅缓冲溢出:清掉积压后补一条可区分的终止错误帧,
+            # 客户端不会把溢出中断误读为正常结束。
+            self._events.clear()
+            self.finish(
+                (
+                    "error",
+                    {
+                        "code": "stream_overflow",
+                        "message": "响应缓冲已溢出，本次执行被中断。请刷新会话后重试。",
+                    },
+                )
+            )
             return
         self._events.append(event)
         self._ready.set()
 
     def finish(self, terminal: SessionEvent | None) -> None:
-        if terminal is not None:
-            self.publish(terminal)
+        # 终止帧绕过容量检查直接入队,保证在溢出清空后仍能送达。
+        if terminal is not None and not self._finished:
+            self._events.append(terminal)
+            self._ready.set()
         self._finished = True
         self._ready.set()
 

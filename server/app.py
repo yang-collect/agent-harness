@@ -255,9 +255,17 @@ def create_app(
 
     @app.exception_handler(SessionError)
     async def session_error(_request: Request, error: SessionError) -> JSONResponse:
-        return JSONResponse(
-            {"detail": str(error)}, status_code=_SESSION_ERROR_STATUS[type(error)]
+        # 按 MRO 就近匹配子类异常;未登记的 SessionError 子类兜底为 503,
+        # 避免新增异常类型时精确查找 KeyError 变成 500。
+        status = next(
+            (
+                code
+                for cls in type(error).__mro__
+                if (code := _SESSION_ERROR_STATUS.get(cls)) is not None
+            ),
+            503,
         )
+        return JSONResponse({"detail": str(error)}, status_code=status)
 
     @app.exception_handler(ClientDisconnect)
     async def client_disconnect(
