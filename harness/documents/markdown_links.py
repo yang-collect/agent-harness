@@ -1,4 +1,4 @@
-"""识别 Markdown 引用的码点区间。"""
+"""识别 Markdown 引用与代码区间的码点区间。"""
 
 import re
 from bisect import bisect_right
@@ -10,6 +10,42 @@ _DELIMITERS = re.compile(r"""\\[^\n]|[][()>"'\n]""")
 _BARE = re.compile(r"(?:\\[^\n]|[^\s()\\])++")
 _WHITESPACE = re.compile(r"\s*")
 _HORIZONTAL = re.compile(r"[ \t]*")
+_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+# 行内代码与 $$..$$ 数学区间,供切块的受保护区间与解析证据映射共享。
+INLINE_CODE_PATTERN = re.compile(r"(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)|\$\$[\s\S]*?\$\$")
+
+
+def fence_marker(line: str) -> re.Match | None:
+    """识别一行是否以围栏代码块开始(三个及以上反引号或波浪线)。"""
+    return _FENCE.match(line)
+
+
+def fence_closes(marker: re.Match, opening: str) -> bool:
+    """判断围栏行是否关闭由 ``opening`` 开始的代码块。"""
+    return (
+        marker[1][0] == opening[0]
+        and len(marker[1]) >= len(opening)
+        and not marker[2].strip()
+    )
+
+
+def code_spans(markdown: str) -> Iterator[tuple[int, int]]:
+    """产出围栏代码块与行内代码的码点区间。"""
+    opening = ""
+    start = 0
+    for line in re.finditer(r"[^\n]+(?:\n|$)", markdown):
+        marker = fence_marker(line[0].rstrip("\n"))
+        if marker and not opening:
+            opening, start = marker[1], line.start()
+        elif marker and fence_closes(marker, opening):
+            yield start, line.end()
+            opening = ""
+        elif not opening:
+            for match in INLINE_CODE_PATTERN.finditer(line[0]):
+                if match[1]:
+                    yield line.start() + match.start(), line.start() + match.end()
+    if opening:
+        yield start, len(markdown)
 
 
 @dataclass(frozen=True)

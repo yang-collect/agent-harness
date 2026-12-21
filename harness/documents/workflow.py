@@ -83,7 +83,11 @@ class DocumentWorkflow:
         resolved,
         remote=None,
     ) -> dict:
-        """在同一事务内替换当前轮次并排入主任务，发布由 worker 完成。"""
+        """在同一事务内替换当前轮次并排入主任务，发布由 worker 完成。
+
+        锁契约:调用方必须先在同一事务连接上以 ``FOR UPDATE`` 持有文档行锁
+        (见 ``pipeline._document(lock=True)``),否则并发轮次替换会互相覆盖。
+        """
         now = self.now(conn)
         attempt_id = uuid4().hex
         if previous:
@@ -135,6 +139,11 @@ class DocumentWorkflow:
         )
 
     def cancel_attempt(self, conn: Connection, document, attempt_id: str) -> dict:
+        """取消指定轮次的在途任务。
+
+        锁契约:与 ``new_attempt`` 相同,调用方须先以 ``FOR UPDATE`` 持有
+        ``document`` 对应的文档行锁,再传入同一事务的连接。
+        """
         document_id = document["id"]
         status = conn.scalar(
             select(attempts.c.status).where(
@@ -398,7 +407,12 @@ class DocumentWorkflow:
                 source["data"],
                 source["url"],
             ), resolved
-        remote = json.loads(active["remote_source"])
+        remote = json.loads(active["remote_source"] or "null")
+        if remote is None:
+            # 外部来源轮次必须携带 remote_source;缺失说明轮次数据损坏,显式拒绝而非 TypeError。
+            raise PipelineError(
+                "invalid_source", "Attempt references a missing remote source"
+            )
         return None, remote
 
     def bind_snapshot(

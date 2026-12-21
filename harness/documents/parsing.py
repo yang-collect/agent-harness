@@ -5,25 +5,20 @@ import binascii
 import csv
 import io
 import json
-import math
 import mimetypes
 import re
-import zipfile
 from bisect import bisect_left, bisect_right
-from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
-from html.parser import HTMLParser
 from itertools import accumulate
 from pathlib import PurePosixPath
 from threading import Lock
 from urllib.parse import unquote, urljoin, urlsplit
 
-from .chunking import code_spans
 from .fetch import Download
-from .markdown_links import ImageReference, image_references
+from .markdown_links import ImageReference, code_spans, image_references
 from .text import normalize_document_text
 from .types import Asset, Parsed, Parser, PipelineError, Snapshot, SourceBlock
 
@@ -50,15 +45,6 @@ _MIMES = {
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
 }
-_TABLE = re.compile(r"<table\b[^>]*>[\s\S]*?</table\s*>", re.IGNORECASE)
-_ROW = re.compile(r"<tr\b[^>]*>[\s\S]*?</tr\s*>", re.IGNORECASE)
-_FIGURE_CAPTION = re.compile(
-    r"^\s*(?:图\s*\d+|(?:Figure|Fig\.)\s+\d+)(?!\d)", re.IGNORECASE
-)
-_PDF_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
-_PDF_WRAPPED_WORD = re.compile(r"([A-Za-z][A-Za-z0-9_]*)\n([A-Za-z0-9_]+)")
-_PDF_WRAPPED_YEARS = re.compile(r"(\b[12]\d{3}[–—-][12]\d{2})\n(\d)\b")
-_PDF_TABLE_LOCK = Lock()
 
 
 def canonical_format(value: str) -> str:
@@ -213,273 +199,6 @@ def _read_text(snapshot: Snapshot) -> Parsed:
     return _line_text(text, snapshot.format)
 
 
-@dataclass
-class _Element:
-    tag: str
-    attrs: dict[str, str | None] = field(default_factory=dict)
-    children: list["_Element | str"] = field(default_factory=list)
-
-    def descendants(self, tag: str) -> Iterable["_Element"]:
-        for node in self.children:
-            if isinstance(node, _Element):
-                if node.tag == tag:
-                    yield node
-                yield from node.descendants(tag)
-
-
-class _HTML(HTMLParser):
-    _VOID = frozenset(
-        {
-            "area",
-            "base",
-            "br",
-            "col",
-            "embed",
-            "hr",
-            "img",
-            "input",
-            "link",
-            "meta",
-            "param",
-            "source",
-            "track",
-            "wbr",
-        }
-    )
-
-    def __init__(self, text: str) -> None:
-        super().__init__(convert_charrefs=True)
-        self.root = _Element("")
-        self.stack = [self.root]
-        self.feed(text)
-        self.close()
-
-    def handle_starttag(self, tag, attrs):
-        if tag in {"td", "th", "tr", "li", "p"}:
-            stop = {
-                "td": {"td", "th"},
-                "th": {"td", "th"},
-                "tr": {"tr"},
-                "li": {"li"},
-                "p": {"p"},
-            }[tag]
-            for node in reversed(self.stack[1:]):
-                if node.tag in stop:
-                    self.handle_endtag(node.tag)
-                    break
-                if node.tag in {"table", "tr", "ul", "ol"}:
-                    break
-        node = _Element(tag, dict(attrs))
-        self.stack[-1].children.append(node)
-        if tag not in self._VOID:
-            self.stack.append(node)
-
-    def handle_endtag(self, tag):
-        for i in range(len(self.stack) - 1, 0, -1):
-            if self.stack[i].tag == tag:
-                del self.stack[i:]
-                break
-
-    def handle_startendtag(self, tag, attrs):
-        self.handle_starttag(tag, attrs)
-        self.handle_endtag(tag)
-
-    def handle_data(self, data):
-        self.stack[-1].children.append(data)
-
-
-def _inline(node: _Element | str) -> str:
-    if isinstance(node, str):
-        return re.sub(r"\s+", " ", node)
-    if node.tag in {
-        "head",
-        "script",
-        "style",
-        "noscript",
-        "template",
-        "nav",
-        "footer",
-        "aside",
-        "svg",
-    }:
-        return ""
-    if node.tag == "img":
-        return (
-            f"![{node.attrs.get('alt') or ''}](<{node.attrs['src']}>)"
-            if node.attrs.get("src")
-            else ""
-        )
-    if node.tag == "br":
-        return "\n"
-    content = "".join(map(_inline, node.children))
-    if node.tag == "a" and node.attrs.get("href") and content.strip():
-        return f"[{content}](<{node.attrs['href']}>)"
-    if node.tag in {"code", "strong", "b", "em", "i"} and content.strip():
-        delimiter = {"code": "`", "strong": "**", "b": "**", "em": "*", "i": "*"}[
-            node.tag
-        ]
-        return delimiter + content + delimiter
-    return content
-
-
-def _rows(table: _Element) -> tuple[list[list[str]], bool, bool]:
-    rows, merged, header = [], False, False
-    for row in table.descendants("tr"):
-        cells = [
-            cell
-            for cell in row.children
-            if isinstance(cell, _Element) and cell.tag in {"td", "th"}
-        ]
-        if not rows:
-            header = any(cell.tag == "th" for cell in cells)
-        merged |= any(
-            any(
-                cell.attrs.get(attr) not in {None, "", "1"}
-                for attr in ("colspan", "rowspan")
-            )
-            for cell in cells
-        )
-        rows.append([_inline(cell).strip() for cell in cells])
-    return rows, merged, header
-
-
-def _retained_table(raw: str) -> str:
-    raw = re.sub(r"\s*(<tr\b)", r"\n\1", raw.strip(), flags=re.IGNORECASE)
-    return re.sub(r"(</tr\s*>)\s*", r"\1\n", raw, flags=re.IGNORECASE)
-
-
-def _serialize(node: _Element | str) -> str:
-    from html import escape
-
-    if isinstance(node, str):
-        return escape(node)
-    attrs = "".join(
-        f' {key}="{escape(value, quote=True)}"'
-        for key, value in node.attrs.items()
-        if value is not None
-    )
-    opening = f"<{node.tag}{attrs}>"
-    if node.tag in _HTML._VOID:
-        return opening
-    return opening + "".join(map(_serialize, node.children)) + f"</{node.tag}>"
-
-
-def add_retained_table(
-    raw: str, builder: MarkdownBuilder, locator: Callable[[int], dict]
-) -> None:
-    start = 0
-    for i, match in enumerate(_ROW.finditer(raw), 1):
-        builder.add(raw[start : match.start()])
-        builder.add(match[0], locator(i))
-        start = match.end()
-    builder.add(raw[start:])
-
-
-def _html(snapshot: Snapshot) -> Parsed:
-    root = _HTML(decode(snapshot.data, html=True)).root
-    if snapshot.kind == "web_url":
-        root = (
-            next(root.descendants("main"), None)
-            or next(root.descendants("article"), None)
-            or root
-        )
-    root = next(root.descendants("body"), root)
-    builder = MarkdownBuilder()
-    paragraph = table_number = 0
-    ignored = {
-        "head",
-        "script",
-        "style",
-        "noscript",
-        "template",
-        "nav",
-        "footer",
-        "aside",
-        "svg",
-    }
-    containers = {
-        "",
-        "html",
-        "body",
-        "main",
-        "article",
-        "section",
-        "div",
-        "ul",
-        "ol",
-        "dl",
-    }
-
-    def add(content: str, prefix: str = "") -> None:
-        nonlocal paragraph
-        if content.strip():
-            paragraph += 1
-            builder.add(
-                prefix + content.strip() + "\n\n",
-                {"type": "html", "paragraph": paragraph},
-            )
-
-    def walk(node: _Element) -> None:
-        nonlocal table_number
-        if node.tag in ignored:
-            return
-        if node.tag == "table":
-            rows, merged, header = _rows(node)
-            table_number += 1
-
-            def locator(row: int) -> dict:
-                return {"type": "html", "table": table_number, "row": row}
-
-            if merged:
-                add_retained_table(_retained_table(_serialize(node)), builder, locator)
-            else:
-                _table_rows(rows, builder, locator, header=header)
-            builder.add("\n\n")
-        elif re.fullmatch(r"h[1-6]", node.tag):
-            add(_inline(node), "#" * int(node.tag[1]) + " ")
-        elif node.tag == "li":
-            add(_inline(node), "- ")
-        elif node.tag == "pre":
-            add(
-                "".join(
-                    part if isinstance(part, str) else _inline(part)
-                    for part in node.children
-                ),
-                "```\n",
-            )
-            builder.add("```\n\n")
-        elif node.tag in containers or any(
-            isinstance(child, _Element) and child.tag == "table"
-            for child in node.children
-        ):
-            buffer = []
-            for child in node.children:
-                if isinstance(child, _Element) and child.tag in containers | {
-                    "table",
-                    "p",
-                    "li",
-                    "pre",
-                    "blockquote",
-                    "h1",
-                    "h2",
-                    "h3",
-                    "h4",
-                    "h5",
-                    "h6",
-                }:
-                    add("".join(buffer))
-                    buffer.clear()
-                    walk(child)
-                else:
-                    buffer.append(_inline(child))
-            add("".join(buffer))
-        else:
-            add(_inline(node))
-
-    walk(root)
-    return builder.parsed()
-
-
 def _image(snapshot: Snapshot) -> Parsed:
     key = "image-1"
     media = (
@@ -492,642 +211,17 @@ def _image(snapshot: Snapshot) -> Parsed:
     )
 
 
-def pdf_page_kind(area_ratio: float, text_length: int) -> str:
-    return (
-        "scanned_page"
-        if area_ratio >= 0.50 or text_length < 10 and area_ratio >= 0.10
-        else "text"
-    )
 
 
-def _pdf_needs_ocr(text: str, largest_image_ratio: float) -> bool:
-    if not text:
-        return largest_image_ratio >= 0.10
-    return text.count("\ufffd") * 2 >= len(text)
-
-
-@dataclass
-class _PdfTable:
-    bounds: tuple[float, float, float, float]
-    rows: list[list[str]]
-    row_bounds: list[tuple[float, float, float, float]]
-    from_ocr: bool = False
-    html: str | None = None
-    has_region: bool = True
-
-
-@dataclass(frozen=True)
-class PdfOcrBlock:
-    label: str
-    content: str
-    region: tuple[float, float, float, float] | None
-
-
-@dataclass
-class _PdfTablePosition:
-    page: int
-    header: tuple[str, ...]
-    left: float
-    right: float
-    bottom: float
-
-    def precedes(self, current: "_PdfTablePosition", top: float) -> bool:
-        # 分页时浏览器会重印表头，用连续页、表头和列域共同判定续表。
-        return (
-            self.page + 1 == current.page
-            and self.header == current.header
-            and self.bottom >= 0.85
-            and top <= 0.15
-            and abs(self.left - current.left) <= 3
-            and abs(self.right - current.right) <= 3
-        )
-
-
-def _pdf_tables(page) -> list[_PdfTable]:
-    tables = []
-    # PyMuPDF 的表格识别会使用库级状态。
-    with _PDF_TABLE_LOCK:
-        for table in page.find_tables(strategy="lines_strict").tables:
-            # 明确的边框可避免把代码背景和插图线条当成单元格。
-            if table.row_count < 2 or table.col_count < 2:
-                continue
-            rows = table.extract()
-            if any(cell is None for row in rows for cell in row):
-                continue
-            if not all(cell.strip() for cell in rows[0]):
-                continue
-            tables.append(_PdfTable(table.bbox, rows, [row.bbox for row in table.rows]))
-    return tables
-
-
-def _pdf_region(page, bounds) -> list[float]:
-    # 文本和表格坐标以未旋转页为准，阅读器定位使用显示坐标。
-    rect = page.rect
-    region = type(rect)(bounds) * page.rotation_matrix & rect
-    if region.is_empty:
-        return []
-    return [
-        (region.x0 - rect.x0) / rect.width,
-        (region.y0 - rect.y0) / rect.height,
-        (region.x1 - rect.x0) / rect.width,
-        (region.y1 - rect.y0) / rect.height,
-    ]
-
-
-def _pdf_table_cell(text: str, words: Counter[str]) -> str:
-    # 从同一 PDF 的文字层找得到完整词时，恢复被单元格折断的单词。
-    def join_word(match: re.Match) -> str:
-        left, right = match.groups()
-        candidate = left + right
-        if words[candidate] > max(words[left], words[right]):
-            return candidate
-        return match[0]
-
-    text = _PDF_WRAPPED_WORD.sub(join_word, text)
-    # 中文和跨行的年份区间无需补空格。
-    text = re.sub(r"(?<=[\u3400-\u9fff])\n(?=[\u3400-\u9fff])", "", text)
-    return _cell(_PDF_WRAPPED_YEARS.sub(r"\1\2", text))
-
-
-def _write_pdf_table(
-    builder: MarkdownBuilder,
-    page,
-    table: _PdfTable,
-    table_number: int,
-    previous_row: int,
-    words: Counter[str],
-) -> int:
-    locator = {"type": "pdf", "page": page.number + 1, "table": table_number}
-    if table.from_ocr and table.has_region:
-        locator["region_kind"] = "table"
-    if table.html is not None:
-        if table.has_region:
-            locator["region"] = _pdf_region(page, table.bounds)
-        add_retained_table(
-            _retained_table(table.html),
-            builder,
-            lambda row: {**locator, "row": row},
-        )
-        builder.add("\n")
-        return len(table.rows)
-    start = 1 if previous_row else 0
-    for offset in range(start, len(table.rows)):
-        row_number = previous_row + offset - start + 1
-        row = table.rows[offset]
-        row_locator = {**locator, "row": row_number}
-        if table.has_region:
-            row_locator["region"] = _pdf_region(page, table.row_bounds[offset])
-        cells = [
-            _cell(cell) if table.from_ocr else _pdf_table_cell(cell, words)
-            for cell in row
-        ]
-        builder.add("| " + " | ".join(cells) + " |\n", row_locator)
-        if row_number == 1:
-            builder.add("| " + " | ".join(["---"] * len(row)) + " |\n")
-    return previous_row + len(table.rows) - start
-
-
-def _pdf_scan_image(page, *, scale_limit: float = 2):
-    longest_edge = max(page.rect.width, page.rect.height)
-    scale = min(scale_limit, 2400 / longest_edge)
-    return page.get_pixmap(matrix=type(page.rotation_matrix)(scale, scale))
-
-
-def _pdf_asset_transform(page, image) -> list[float] | None:
-    """构造从图片归一化坐标到 PDF 显示页归一化坐标的仿射变换。"""
-    matrix = type(page.rotation_matrix)(*image["transform"]) * page.rotation_matrix
-    rect = page.rect
-    a, b, c, d, e, f = matrix
-    transform = [
-        a / rect.width,
-        b / rect.height,
-        c / rect.width,
-        d / rect.height,
-        (e - rect.x0) / rect.width,
-        (f - rect.y0) / rect.height,
-    ]
-    a, b, c, d, e, f = transform
-    if all(
-        -1e-6 <= coordinate <= 1 + 1e-6
-        for x in (0, 1)
-        for y in (0, 1)
-        for coordinate in (a * x + c * y + e, b * x + d * y + f)
-    ):
-        return transform
-    return None
-
-
-def _pdf_native_entries(page, locator, blocks, tables, *, include_figures, layout):
-    rect_type = type(page.rect)
-    table_rects = [rect_type(table.bounds) for table in tables]
-    entries = [(table.bounds[1], table.bounds[0], table, locator) for table in tables]
-    assets = []
-    for x0, y0, x1, y1, text, *_ in blocks:
-        bounds = rect_type(x0, y0, x1, y1)
-        area = bounds.get_area()
-        if area and any(
-            (bounds & table).get_area() >= area * 0.75 for table in table_rects
-        ):
-            continue
-        location = dict(locator)
-        if region := _pdf_region(page, bounds):
-            location["region"] = region
-        entries.append((y0, x0, text, location))
-    if not include_figures:
-        return entries, assets
-    for image in page.get_image_info(xrefs=True):
-        if not image["xref"]:
-            continue
-        region = _pdf_region(page, image["bbox"])
-        if layout and not region:
-            continue
-        extracted = page.parent.extract_image(image["xref"])
-        if not extracted:
-            continue
-        key = f"figure-{sha256(extracted['image']).hexdigest()}"
-        location = dict(locator)
-        if region:
-            location["region"] = region
-        if layout:
-            location["asset"] = key
-            if transform := _pdf_asset_transform(page, image):
-                location["asset_transform"] = transform
-        assets.append(
-            Asset(
-                key,
-                extracted["image"],
-                f"image/{extracted['ext']}",
-                location=(location,),
-            )
-        )
-        x0, y0, *_ = image["bbox"]
-        entries.append((y0, x0, f"![Figure](asset://{key})\n", location))
-    return entries, assets
-
-
-def _pdf_ocr_entries(page, blocks: list[PdfOcrBlock], raster, locator: dict):
-    entries, assets, warnings = [], [], []
-    rect = page.rect
-    for index, block in enumerate(blocks, 1):
-        content = block.content
-        region = block.region
-        location = {**locator, "ocr": True}
-        bounds = None
-        if region:
-            bounds = type(rect)(
-                *[
-                    v * size
-                    for v, size in zip(
-                        region, (rect.width, rect.height) * 2, strict=True
-                    )
-                ]
-            )
-            location["region"] = list(region)
-        if block.label in {"image", "picture", "figure", "chart"} and bounds:
-            # 裁图和定位都以实际渲染后的像素边界为准。
-            x0 = int(region[0] * raster.width)
-            y0 = int(region[1] * raster.height)
-            x1 = min(raster.width, math.ceil(region[2] * raster.width))
-            y1 = min(raster.height, math.ceil(region[3] * raster.height))
-            pixmap = type(raster)(raster.colorspace, (x0, y0, x1, y1), False)
-            pixmap.copy(raster, pixmap.irect)
-            key = f"page-{page.number + 1}-ocr-figure-{index}"
-            extent = [
-                x0 / raster.width,
-                y0 / raster.height,
-                x1 / raster.width,
-                y1 / raster.height,
-            ]
-            left, top, right, bottom = extent
-            location = {
-                **location,
-                "asset": key,
-                "region": extent,
-                "asset_transform": [right - left, 0, 0, bottom - top, left, top],
-            }
-            assets.append(
-                Asset(key, pixmap.tobytes("png"), "image/png", location=(location,))
-            )
-            content = f"![Figure](asset://{key})\n"
-        elif block.label == "table":
-            table = next(_HTML(content).root.descendants("table"), None)
-            rows, merged, _ = _rows(table) if table else ([], False, False)
-            if not any(cell.strip() for row in rows for cell in row):
-                warnings.append(
-                    f"PDF page {page.number + 1}: OCR returned an empty table"
-                )
-                continue
-            regular = (
-                len(rows) > 1
-                and len(rows[0]) > 1
-                and all(cell.strip() for cell in rows[0])
-                and all(len(row) == len(rows[0]) for row in rows)
-                and not merged
-            )
-            if not regular:
-                warnings.append(
-                    f"PDF page {page.number + 1}: OCR table grid needs review"
-                )
-            table_box = (bounds or rect) * page.derotation_matrix
-            if bounds is None:
-                warnings.append(f"PDF page {page.number + 1}: OCR table has no region")
-            content = _PdfTable(
-                tuple(table_box),
-                rows,
-                [tuple(table_box)] * len(rows),
-                from_ocr=True,
-                html=content if not regular else None,
-                has_region=bounds is not None,
-            )
-        elif content:
-            prefix = {"doc_title": "# ", "title": "# ", "paragraph_title": "## "}.get(
-                block.label, ""
-            )
-            content = (prefix if not content.startswith("#") else "") + content + "\n\n"
-        if content:
-            entries.append((0, 0, content, location))
-    return entries, assets, warnings
-
-
-def parse_pdf(
-    snapshot: Snapshot,
-    *,
-    layout: bool = True,
-    recognize_page: Callable[[bytes], list[PdfOcrBlock]] | None = None,
-) -> Parsed:
-    """按页组装 PDF 正文、表格与图片，可对缺少可用文字的页调用 OCR。"""
-    try:
-        import pymupdf
-    except ImportError as error:
-        raise PipelineError(
-            "adapter_unavailable", "Install the documents extra to parse PDF"
-        ) from error
-    builder = MarkdownBuilder()
-    assets = []
-    warnings = []
-    table_number = table_row = 0
-    previous_table = None
-    words: Counter[str] = Counter()
-    counted_words = False
-    try:
-        document = pymupdf.open(stream=snapshot.data, filetype="pdf")
-    except pymupdf.FileDataError as error:
-        raise PipelineError(
-            "source_invalid", "PDF document could not be opened"
-        ) from error
-    with document:
-        for i, page in enumerate(document, 1):
-            if i > 1 and previous_table is None:
-                builder.add("\n\n")
-            locator = {"type": "pdf", "page": i}
-            rect = page.rect
-            rotation = page.rotation_matrix
-            images = page.get_image_info()
-            areas = [
-                (pymupdf.Rect(image["bbox"]) * rotation & rect).get_area()
-                for image in images
-            ]
-            ratio = sum(areas) / rect.get_area() if rect.get_area() else 0
-            blocks = [
-                block for block in page.get_text("blocks", sort=True) if block[6] == 0
-            ]
-            text_length = sum(len(block[4].strip()) for block in blocks)
-            fallback = False
-            raster = None
-            if recognize_page is not None:
-                # 混合模式同时考虑文字质量和最大单张图片的覆盖率。
-                text = "".join("".join(block[4].split()) for block in blocks)
-                largest_image_ratio = (
-                    max(areas, default=0) / rect.get_area() if rect.get_area() else 0
-                )
-                fallback = _pdf_needs_ocr(text, largest_image_ratio)
-                scanned = fallback
-            else:
-                scanned = pdf_page_kind(ratio, text_length) == "scanned_page" and (
-                    not layout or text_length < 10
-                )
-            if fallback:
-                raster = _pdf_scan_image(page)
-                recognized = recognize_page(raster.tobytes("png"))
-                entries, crops, page_warnings = _pdf_ocr_entries(
-                    page, recognized, raster, locator
-                )
-                assets.extend(crops)
-                warnings.extend(page_warnings)
-                scanned = not any(
-                    isinstance(entry[2], _PdfTable) or "asset" not in entry[3]
-                    for entry in entries
-                )
-                if scanned:
-                    warnings.append(f"PDF page {i}: layout OCR returned no text")
-            else:
-                tables = _pdf_tables(page) if layout and not scanned else []
-                if tables and not counted_words:
-                    words.update(
-                        word
-                        for source_page in document
-                        for word in _PDF_WORD.findall(source_page.get_text())
-                    )
-                    counted_words = True
-                entries, figures = _pdf_native_entries(
-                    page,
-                    locator,
-                    blocks,
-                    tables,
-                    include_figures=not scanned,
-                    layout=layout,
-                )
-                assets.extend(figures)
-            figure = None
-            for _, _, content, location in sorted(entries, key=lambda entry: entry[:2]):
-                if isinstance(content, _PdfTable):
-                    header = tuple("".join(cell.split()) for cell in content.rows[0])
-                    bounds = pymupdf.Rect(content.bounds) * rotation & rect
-                    position = _PdfTablePosition(
-                        i, header, bounds.x0, bounds.x1, bounds.y1 / rect.height
-                    )
-                    continuation = (
-                        content.html is None
-                        and content.has_region
-                        and previous_table is not None
-                        and previous_table.precedes(position, bounds.y0 / rect.height)
-                    )
-                    if not continuation:
-                        if (
-                            content.from_ocr
-                            and content.has_region
-                            and previous_table
-                            and previous_table.page == i - 1
-                            and bounds.y0 <= rect.height * 0.15
-                        ):
-                            warnings.append(
-                                f"PDF page {i}: OCR table continuation needs review"
-                            )
-                        table_number += 1
-                        table_row = 0
-                        builder.add("\n\n")
-                    table_row = _write_pdf_table(
-                        builder, page, content, table_number, table_row, words
-                    )
-                    previous_table = (
-                        position
-                        if content.html is None and content.has_region
-                        else None
-                    )
-                    figure = None
-                    continue
-                if previous_table is not None:
-                    builder.add("\n")
-                    previous_table = None
-                if "asset" in location:
-                    builder.add("\n")
-                    figure = location
-                elif figure is not None:
-                    if (
-                        _FIGURE_CAPTION.match(content)
-                        and "region" in location
-                        and "region" in figure
-                    ):
-                        left, top, right, _ = location["region"]
-                        fig_left, _, fig_right, fig_bottom = figure["region"]
-                        if (
-                            -0.02 <= top - fig_bottom <= 0.04
-                            and left < fig_right
-                            and right > fig_left
-                        ):
-                            location["asset"] = figure["asset"]
-                    figure = None
-                builder.add(content, location)
-                if content.startswith("![Figure]") and layout:
-                    builder.add("\n")
-            if scanned:
-                if previous_table is not None:
-                    builder.add("\n\n")
-                previous_table = None
-                key = f"page-{i}"
-                image = (raster or _pdf_scan_image(page)).tobytes("png")
-                if layout:
-                    locator = {
-                        **locator,
-                        "region": [0, 0, 1, 1],
-                        "asset_transform": [1, 0, 0, 1, 0, 0],
-                    }
-                assets.append(
-                    Asset(key, image, "image/png", "scanned_page", (locator,))
-                )
-                builder.add(f"![Page {i}](asset://{key})", locator)
-    return replace(builder.parsed(assets), warnings=tuple(warnings))
-
-
-_DOCX_HEADING_NAME = re.compile(r"(?:heading|标题)\s*([1-6])", re.IGNORECASE)
-_DOCX_HEADING_ID = re.compile(r"(?:heading)?\s*([1-6])", re.IGNORECASE)
-
-
-def _docx_heading_level(style) -> int:
-    """从样式名或样式 ID 识别标题层级,兼容英文与中文(含 WPS)模板命名。
-
-    中文 Word 会以本地化样式名("标题 1")保存,部分模板小写 "heading 1";
-    WPS 生成的内置标题样式 ID 为纯数字,由 builtin 标记排除同名自定义样式。
-    """
-    if style is None:
-        return 0
-    if match := _DOCX_HEADING_NAME.fullmatch(style.name or ""):
-        return int(match[1])
-    style_id = style.style_id or ""
-    if match := _DOCX_HEADING_NAME.fullmatch(style_id):
-        return int(match[1])
-    if style.builtin and (match := _DOCX_HEADING_ID.fullmatch(style_id)):
-        return int(match[1])
-    return 0
-
-
-def _office(snapshot: Snapshot) -> Parsed:
-    try:
-        with zipfile.ZipFile(io.BytesIO(snapshot.data)) as archive:
-            if sum(info.file_size for info in archive.infolist()) > 128 * 1024 * 1024:
-                raise PipelineError(
-                    "source_too_large", "Expanded Office document exceeds 128 MiB"
-                )
-    except zipfile.BadZipFile as error:
-        raise PipelineError(
-            "source_invalid", "Office document is not a valid archive"
-        ) from error
-    builder = MarkdownBuilder()
-    stream = io.BytesIO(snapshot.data)
-    try:
-        if snapshot.format == "docx":
-            from docx import Document
-            from docx.table import Table
-
-            document = Document(stream)
-            assets = []
-            for i, element in enumerate(document.iter_inner_content(), 1):
-                if isinstance(element, Table):
-                    _table_rows(
-                        [[cell.text for cell in row.cells] for row in element.rows],
-                        builder,
-                        lambda row, table=i: {
-                            "type": "docx",
-                            "table": table,
-                            "row": row,
-                        },
-                    )
-                    builder.add("\n")
-                else:
-                    level = _docx_heading_level(element.style)
-                    prefix = f"{'#' * level} " if level else ""
-                    locator = {"type": "docx", "paragraph": i}
-                    builder.add(prefix + element.text + "\n\n", locator)
-                    for blip in element._element.xpath(".//a:blip"):
-                        relation = blip.get(
-                            "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
-                        )
-                        if relation and relation in document.part.related_parts:
-                            image = document.part.related_parts[relation]
-                            key = f"figure-{sha256(image.blob).hexdigest()}"
-                            assets.append(
-                                Asset(
-                                    key,
-                                    image.blob,
-                                    image.content_type,
-                                    location=(locator,),
-                                )
-                            )
-                            builder.add(f"![Figure](asset://{key})\n", locator)
-            return builder.parsed(assets)
-        if snapshot.format == "xlsx":
-            from openpyxl import load_workbook
-
-            book = load_workbook(stream, read_only=True, data_only=True)
-            try:
-                for sheet in book.worksheets:
-                    builder.add(f"## {sheet.title}\n\n")
-                    rows = []
-                    for row in sheet.values:
-                        if (
-                            len(row) > 16384
-                            or (len(rows) + 1) * max(len(row), 1) > 2_000_000
-                        ):
-                            raise PipelineError(
-                                "source_too_large", "Worksheet exceeds the cell limit"
-                            )
-                        rows.append(list(row))
-                    _table_rows(
-                        rows,
-                        builder,
-                        lambda row, sheet_name=sheet.title: {
-                            "type": "xlsx",
-                            "sheet": sheet_name,
-                            "row": row,
-                        },
-                    )
-                    builder.add("\n")
-            finally:
-                book.close()
-        else:
-            from pptx import Presentation
-            from pptx.enum.shapes import MSO_SHAPE_TYPE
-
-            assets = []
-            for i, slide in enumerate(Presentation(stream).slides, 1):
-                title = slide.shapes.title
-                for j, shape in enumerate(slide.shapes, 1):
-                    locator = {"type": "pptx", "page": i, "shape": j}
-                    if shape.has_table:
-                        _table_rows(
-                            [
-                                [cell.text for cell in row.cells]
-                                for row in shape.table.rows
-                            ],
-                            builder,
-                            lambda row, location=locator: {**location, "row": row},
-                        )
-                    elif shape.has_text_frame:
-                        prefix = (
-                            "## "
-                            if title is not None and shape.shape_id == title.shape_id
-                            else ""
-                        )
-                        builder.add(prefix + shape.text + "\n\n", locator)
-                    elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
-                        image = shape.image
-                        key = f"figure-{sha256(image.blob).hexdigest()}"
-                        assets.append(
-                            Asset(
-                                key, image.blob, image.content_type, location=(locator,)
-                            )
-                        )
-                        builder.add(f"![Figure](asset://{key})\n\n", locator)
-            return builder.parsed(assets)
-    except ImportError as error:
-        raise PipelineError(
-            "adapter_unavailable",
-            "Install the documents extra to parse Office documents",
-        ) from error
-    except (ValueError, KeyError) as error:
-        # 归档有效但结构损坏（docx/xlsx/pptx 加载失败）归为来源数据问题。
-        raise PipelineError(
-            "source_invalid",
-            f"Office document could not be parsed ({type(error).__name__}: {error})",
-        ) from error
-    return builder.parsed()
-
-
-def builtin_parsers() -> tuple[Parser, ...]:
-    return (
-        Parser("text", "1", frozenset({"txt", "md", "csv", "json"}), _read_text),
-        Parser("html", "1", frozenset({"html"}), _html),
-        Parser("image", "1", _IMAGES, _image),
-        Parser("pdf", "2", frozenset({"pdf"}), parse_pdf),
-        Parser(
-            "pdf",
-            "1",
-            frozenset({"pdf"}),
-            partial(parse_pdf, layout=False),
-            default=False,
-        ),
-        Parser("office", "1", _OFFICE, _office),
-    )
+# 表格保留与归一化复用 HTML 解析的内部实现;html_parser 只依赖本模块
+# 上方已定义的契约与助手,此处导入不会形成加载环。
+from .html_parser import (  # noqa: E402
+    _ROW,
+    _TABLE,
+    _rows,
+    first_table,
+    retained_table,
+)
 
 
 @dataclass(frozen=True)
@@ -1272,11 +366,13 @@ def _table_edits(markdown: str) -> Iterable[Edit]:
     )
     for match in matches:
         raw = match[0]
-        table = next(_HTML(raw).root.descendants("table"))
+        table = first_table(raw)
+        if table is None:
+            continue
         rows, merged, header = _rows(table)
         builder = MarkdownBuilder()
         if merged:
-            add_retained_table(_retained_table(raw), builder, lambda row: {"row": row})
+            add_retained_table(retained_table(raw), builder, lambda row: {"row": row})
         elif rows:
             _table_rows(rows, builder, lambda row: {"row": row}, header=header)
         else:
@@ -1460,3 +556,52 @@ class EvidenceResolver:
             }
             for lo, hi, locator in parts
         ]
+
+
+# 拆分后的解析器模块在包内按需加载;这里通过模块 __getattr__ 保持
+# "from .parsing import parse_pdf" 等既有导入路径不变(纯移动,零调用方改动)。
+_FACADE_NAMES = {
+    "parse_pdf": "parse_pdf",
+    "PdfOcrBlock": "PdfOcrBlock",
+    "pdf_page_kind": "pdf_page_kind",
+    "_pdf_needs_ocr": "_pdf_needs_ocr",
+    "add_retained_table": "add_retained_table",
+}
+
+
+def __getattr__(name: str):
+    target = _FACADE_NAMES.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name == "add_retained_table":
+        from .html_parser import add_retained_table
+        return add_retained_table
+    from . import pdf_parser
+    return getattr(pdf_parser, name)
+
+
+def _load_parsers() -> tuple[Parser, ...]:
+    # 延迟加载各解析器模块,避免 parsing(契约层)与解析器互相依赖成环。
+    from .html_parser import _html
+    from .office_parser import _office
+    from .pdf_parser import parse_pdf
+
+    return (
+        Parser("text", "1", frozenset({"txt", "md", "csv", "json"}), _read_text),
+        Parser("html", "1", frozenset({"html"}), _html),
+        Parser("image", "1", _IMAGES, _image),
+        Parser("pdf", "2", frozenset({"pdf"}), parse_pdf),
+        Parser(
+            "pdf",
+            "1",
+            frozenset({"pdf"}),
+            partial(parse_pdf, layout=False),
+            default=False,
+        ),
+        Parser("office", "1", _OFFICE, _office),
+    )
+
+
+def builtin_parsers() -> tuple[Parser, ...]:
+    return _load_parsers()
+

@@ -78,6 +78,12 @@ def main() -> None:
             if args.document_model not in models:
                 parser.error("--document-model must name a model in the global YAML")
             model = models[args.document_model].to_llm_config()
+        oxr_api_key = getenv("HARNESS_DOCUMENT_OXR_API_KEY")
+        # 配置缺失在启动期显式失败,而不是带着哑值伪装成运行期 ocr_failed。
+        if args.document_oxr_url and not (oxr_api_key and oxr_api_key.strip()):
+            parser.error(
+                "--document-oxr-url requires HARNESS_DOCUMENT_OXR_API_KEY to be set"
+            )
         config = DocumentWorkerConfig(
             dsn=args.documents_dsn,
             allowed_hosts=tuple(args.document_allowed_host),
@@ -86,7 +92,7 @@ def main() -> None:
             paddleocr_url=args.document_paddleocr_url,
             paddleocr_text_url=args.document_paddleocr_text_url,
             oxr_url=args.document_oxr_url,
-            oxr_api_key=getenv("HARNESS_DOCUMENT_OXR_API_KEY") or "dummy",
+            oxr_api_key=oxr_api_key or "",
         )
         documents = config.build_pipeline()
         document_worker = partial(document_worker_process, config)
