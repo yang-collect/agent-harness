@@ -273,7 +273,8 @@ class ServerTests(IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(response.status_code, 503)
-        self.assertIn("文档服务尚未启用", response.json()["detail"])
+        self.assertEqual(response.json()["detail"]["code"], "attachments_unavailable")
+        self.assertIn("文档服务尚未启用", response.json()["detail"]["message"])
 
     async def test_queued_document_submit_rechecks_worker_before_writing(self):
         worker_stopped = Event()
@@ -632,7 +633,22 @@ class ServerTests(IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 await response
-        self.assertEqual(writes, [[("delta", {"id": "message", "text": "text"})]])
+        # 慢订阅不阻塞图执行;缓冲溢出后客户端收到可区分的终止错误帧而非静默截断。
+        self.assertEqual(
+            writes,
+            [
+                [("delta", {"id": "message", "text": "text"})],
+                [
+                    (
+                        "error",
+                        {
+                            "code": "stream_overflow",
+                            "message": "响应缓冲已溢出，本次执行被中断。请刷新会话后重试。",
+                        },
+                    )
+                ],
+            ],
+        )
 
     async def test_final_state_read_failure_ends_stream_and_releases_session(self):
         session = await self.create_session()

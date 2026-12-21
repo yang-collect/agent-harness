@@ -91,7 +91,7 @@ def document_http_error(
             },
         )
     if error.code == "attachments_unavailable":
-        return HTTPException(503, detail=str(error))
+        return HTTPException(503, detail=error.as_dict())
     return HTTPException(_STATUS.get(error.code, 422), detail=error.as_dict())
 
 
