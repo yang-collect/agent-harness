@@ -14,6 +14,11 @@ chunks_with_assets = chunks.outerjoin(
 
 
 def reading_order() -> tuple:
+    """返回结果集的排序键，按原文位置排布发布块并保证次序稳定。
+
+    优先按块起点或关联资源位置升序，空值排在最后，再以块类型、
+    块内序号与块 ID 兜底，避免同位内容的顺序抖动。
+    """
     return (
         func.coalesce(chunks.c.span_start, assets.c.position).nulls_last(),
         assets.c.seq.nulls_last(),

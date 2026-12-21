@@ -13,9 +13,9 @@ from uuid import uuid4
 from .parsing import (
     MarkdownBuilder,
     PdfOcrBlock,
-    add_retained_table,
     parse_pdf,
 )
+from .tables import add_retained_table
 from .types import Asset, OcrLine, Parsed, Parser, PipelineError, Snapshot
 
 _IMAGES = frozenset({"png", "jpg", "webp", "bmp"})
@@ -23,8 +23,10 @@ _FIGURES = {"image", "picture", "figure", "chart"}
 _HEADINGS = {"doc_title": "#", "title": "#", "paragraph_title": "##"}
 _MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 # 服务响应结构校验的统一异常集合与归一出口:各捕获点此前元组各自漂移,收敛于此。
+# EOFError:非 PDF 单帧图在服务误报多页时,PIL 的 seek 超帧会抛出。
 _INVALID_SHAPE = (
     AttributeError,
+    EOFError,
     IndexError,
     KeyError,
     OverflowError,
@@ -39,6 +41,12 @@ def _invalid_result(error: Exception, message: str) -> NoReturn:
 
 
 def _post(url: str, body: bytes, content_type: str, timeout: float) -> dict:
+    """向 OCR 服务发起 HTTP POST，返回解析后的 JSON 字典。
+
+    端点仅接受 HTTP 或 HTTPS；非 200 响应归为 ocr_http_error（429
+    与 5xx 可重试），网络失败归为可重试的 ocr_unavailable，响应
+    超过 32 MiB 或不是 JSON 对象归为 ocr_invalid_result。
+    """
     endpoint = urlsplit(url)
     if endpoint.scheme not in {"http", "https"} or not endpoint.hostname:
         raise PipelineError("invalid_config", "OCR endpoint must use HTTP or HTTPS")
@@ -60,6 +68,7 @@ def _post(url: str, body: bytes, content_type: str, timeout: float) -> dict:
                     f"OCR service returned HTTP {response.status}",
                     retryable=response.status in {408, 429} or response.status >= 500,
                 )
+            # 只多读 1 字节:足以在下方判定超限,又不会把超长响应整个读进内存。
             raw = response.read(_MAX_RESPONSE_BYTES + 1)
     except (OSError, http.client.HTTPException) as error:
         raise PipelineError(
@@ -81,6 +90,11 @@ def _post(url: str, body: bytes, content_type: str, timeout: float) -> dict:
 
 
 def _region(bbox, width: float = 1, height: float = 1) -> list[float] | None:
+    """把像素边界框按页宽高归一化到 0 到 1，无效时返回 None。
+
+    bbox 必须是四个有限数值组成的列表；页宽高不大于 0，或归一化
+    后退化为零面积矩形，同样视为无效。
+    """
     if (
         not isinstance(bbox, list)
         or len(bbox) != 4
@@ -105,6 +119,11 @@ def paddleocr_image_ocr(
     """为图片任务提供逐行文本和图片内坐标。"""
 
     def recognize(asset: Asset) -> tuple[OcrLine, ...]:
+        """上传图片字节，把服务返回的行数据校验后组装成 OcrLine 元组。
+
+        行文本去首尾空白，region 必须已是归一化坐标，confidence
+        可省略或落在 0 到 1；结构不合法统一归为 ocr_invalid_result。
+        """
         result = _post(url, asset.data, "application/octet-stream", timeout)
         try:
             lines = result["lines"]
@@ -229,6 +248,7 @@ def _read_pages(snapshot: Snapshot, pages: list[dict]) -> Parsed:
 
 
 def _paddle_pages(url: str, data: bytes, fmt: str, timeout: float) -> list[dict]:
+    """把原件字节连同格式参数 POST 给 PaddleOCR 服务，返回逐页结果。"""
     endpoint = urlsplit(url)
     query = urlencode({"format": fmt})
     if endpoint.query:
@@ -243,7 +263,9 @@ def _paddle_pages(url: str, data: bytes, fmt: str, timeout: float) -> list[dict]
 
 
 def paddleocr_parser(url: str, *, timeout: float = 900) -> Parser:
+    """构造直接解析图片与 PDF/TIFF 的 PaddleOCR 解析器。"""
     def read(snapshot: Snapshot) -> Parsed:
+        """请求逐页版面结果，把每块坐标归一化后按阅读顺序写入正文。"""
         try:
             pages = _paddle_pages(url, snapshot.data, snapshot.format, timeout)
             for page in pages:
@@ -260,6 +282,11 @@ def paddleocr_hybrid_parser(url: str, *, timeout: float = 90) -> Parser:
     """只把 PDF 解析器选中的缺字页交给 PaddleOCR 版面服务。"""
 
     def recognize_page(data: bytes) -> list[PdfOcrBlock]:
+        """把单个 PDF 页栅格图交给服务，返回校验后的版面块列表。
+
+        服务应只返回一页，否则视为结构异常；块坐标经归一化，
+        无效时记为 None。
+        """
         try:
             pages = _paddle_pages(url, data, "png", timeout)
             # 服务处理单张栅格图，原 PDF 页号由调用方补回。
@@ -280,6 +307,7 @@ def paddleocr_hybrid_parser(url: str, *, timeout: float = 90) -> Parser:
             raise _invalid_result(error, "Invalid PaddleOCR single-page result")
 
     def read(snapshot: Snapshot) -> Parsed:
+        """解析 PDF，把单页 OCR 回调交给 PDF 解析器按需调用。"""
         return parse_pdf(snapshot, recognize_page=recognize_page)
 
     return Parser("pdf-hybrid", "1", frozenset({"pdf"}), read, default=False)
@@ -288,6 +316,11 @@ def paddleocr_hybrid_parser(url: str, *, timeout: float = 90) -> Parser:
 def oxr_parser(url: str, *, api_key: str, timeout: float = 900) -> Parser:
     """api_key 必填:缺失的配置应在装配期显式失败,而非伪装成运行期 ocr_failed。"""
     def read(snapshot: Snapshot) -> Parsed:
+        """以 multipart 表单上传原件，把 OXR 响应映射成统一页结构后写入正文。
+
+        服务返回码非 0 抛 ocr_failed；页号、块类型与坐标按 OXR
+        字段转换，结构不合法归为 ocr_invalid_result。
+        """
         boundary = uuid4().hex
         delimiter = f"--{boundary}\r\n".encode()
         fields = {

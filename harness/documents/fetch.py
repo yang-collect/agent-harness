@@ -26,6 +26,11 @@ _RESOLVE_TIMEOUT_SECONDS = 10.0
 
 
 def _resolve_addresses(host: str, port: int) -> list[str]:
+    """在限时线程里解析主机地址，返回去重后的 IP 列表。
+
+    getaddrinfo 没有超时参数，放到单线程池里限时等待，超时抛
+    可重试的 remote_unavailable；结果保留解析器返回的顺序。
+    """
     pool = ThreadPoolExecutor(max_workers=1)
     future = pool.submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
     try:
@@ -54,11 +59,19 @@ class RemoteFetcher:
     def __init__(
         self, allowed_hosts: set[str], max_bytes: int, timeout: float = 15
     ) -> None:
+        """登记允许域名（转小写并去掉结尾点）、响应体上限与超时秒数。"""
         self.allowed_hosts = {host.casefold().rstrip(".") for host in allowed_hosts}
         self.max_bytes = max_bytes
         self.timeout = timeout
 
     def __call__(self, url: str) -> Download:
+        """校验并下载远程原件，返回响应体、媒体类型与文件名。
+
+        URL 必须是允许域名上的 HTTP 或 HTTPS 且只用默认端口；解析
+        出的地址须全部为公网单播地址，连接时按序钉定 IP 以防 DNS
+        重绑定。响应边读边核对总量与截止时间，超限抛
+        source_too_large，网络失败归为可重试的 remote_unavailable。
+        """
         try:
             parts = urlsplit(url)
             host = (parts.hostname or "").encode("idna").decode().rstrip(".")

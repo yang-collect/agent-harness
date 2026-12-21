@@ -40,6 +40,7 @@ _ENTRY_ROWS = (
 
 
 def _visible_entries():
+    """返回判定索引条目当前可见的公共过滤条件，供各查询复用。"""
     return (
         documents.c.active_generation == chunks.c.generation,
         documents.c.enabled,
@@ -69,6 +70,11 @@ def delete_index_generations(conn: Connection, generations: Sequence[str]) -> No
 
 
 def _terms(text: str) -> Iterator[str]:
+    """把文本切成全文索引词项，统一先转小写。
+
+    中文等 CJK 文本产出单字与相邻二字组合；其他文字按连续词
+    切分，超长单词每 500 字符一段。
+    """
     for match in _TERMS.finditer(text.casefold()):
         term = match[0]
         if _CJK.match(term):
@@ -89,15 +95,23 @@ class PostgresIndex:
     external_state = False
 
     def __init__(self, store: Store) -> None:
+        """绑定索引所属的文档库存储。"""
         self.store = store
 
     def count_tokens(self, text: str) -> int:
+        """返回文本长度与词项数中的较大者，作为 token 量的估算。"""
         return max(len(text), sum(1 for _ in _terms(text)))
 
     def check_quota(self, scope: Scope, items: Sequence[IndexItem]) -> None:
+        """默认不做配额检查，需要配额的外部索引子类覆写此方法。"""
         pass
 
     def upsert(self, items: Sequence[IndexItem]) -> None:
+        """把条目文本分词后写入全文索引表，条目已存在则更新。
+
+        写入前先以只读行锁锁定既有索引行，避免与回收器并发写入
+        已失效条目；空列表直接返回。
+        """
         if not items:
             return
         # 先锁定元数据行，防止与回收器并发写入已失效的索引项。
@@ -123,6 +137,7 @@ class PostgresIndex:
             )
 
     def verify(self, ids: Sequence[str]) -> bool:
+        """检查给定条目 ID 是否都已登记在本地全文索引中。"""
         with self.store.connection() as conn:
             total = conn.scalar(
                 select(func.count())
@@ -132,6 +147,7 @@ class PostgresIndex:
             return total == len(ids)
 
     def delete(self, ids: Sequence[str]) -> None:
+        """按条目 ID 从本地全文索引中删除词项。"""
         with self.store.transaction() as conn:
             conn.execute(
                 lexical_items.delete().where(
@@ -140,6 +156,7 @@ class PostgresIndex:
             )
 
     def delete_generation(self, generation: str) -> None:
+        """删除指定版本登记的全部索引词项，与文档库在同一事务内清理。"""
         with self.store.transaction() as conn:
             conn.execute(
                 lexical_items.delete().where(
@@ -153,6 +170,11 @@ class PostgresIndex:
         scope: Scope,
         query: str,
     ) -> Iterable[tuple[str, float]]:
+        """逐条产出命中的条目 ID 与全文相关度分数。
+
+        查询分词后没有词项时不产出任何结果；结果按分数降序、
+        条目 ID 升序排列。
+        """
         ranked = self._ranked(scope, query)
         if ranked is None:
             return
@@ -187,6 +209,11 @@ class PostgresIndex:
 
     @staticmethod
     def _ranked(scope: Scope, query: str):
+        """构建全文检索语句与相关度打分表达式，查询无词项时返回 None。
+
+        查询截断到前 1024 字符并取前 128 个去重词项，以 OR 组成
+        tsquery，语句按 scope 过滤候选条目。
+        """
         terms = list(dict.fromkeys(_terms(query[:1024])))[:128]
         if not terms:
             return

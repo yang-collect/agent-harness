@@ -3,12 +3,26 @@
 import io
 import re
 import zipfile
+from hashlib import sha256
 
-from .parsing import MarkdownBuilder, _table_rows
+from .parsing import MarkdownBuilder
+from .tables import render_table_rows
 from .types import Asset, Parsed, PipelineError, Snapshot
 
 _DOCX_HEADING_NAME = re.compile(r"(?:heading|标题)\s*([1-6])", re.IGNORECASE)
 _DOCX_HEADING_ID = re.compile(r"(?:heading)?\s*([1-6])", re.IGNORECASE)
+# 解压后内容总量的上限,防范 Office 包内的 ZIP 炸弹。
+_MAX_EXPANDED_BYTES = 128 * 1024 * 1024
+
+
+def _iter_docx_images(element):
+    """收集段落元素中的图片引用节点(a:blip)。
+
+    依赖 python-docx 的内部 XML 元素属性(element._element);该库升级若
+    改动此内部结构,图片会静默丢失而非报错——test_office_pictures_become_assets
+    以带图 docx 钉住此路径,升级时先核对该测试。
+    """
+    return element._element.xpath(".//a:blip")
 
 
 def _docx_heading_level(style) -> int:
@@ -30,9 +44,16 @@ def _docx_heading_level(style) -> int:
 
 
 def _office(snapshot: Snapshot) -> Parsed:
+    """按 docx、xlsx、pptx 三种格式解包 Office 文件并写入 Markdown。
+
+    解包前先检查解压总量以防 ZIP 炸弹；docx 逐段落写正文并登记
+    内嵌图片，xlsx 逐工作表渲染表格，pptx 逐形状写文本、表格与
+    图片。归档无效或 OOXML 部件缺失归为 source_invalid，缺可选
+    依赖抛 adapter_unavailable。
+    """
     try:
         with zipfile.ZipFile(io.BytesIO(snapshot.data)) as archive:
-            if sum(info.file_size for info in archive.infolist()) > 128 * 1024 * 1024:
+            if sum(info.file_size for info in archive.infolist()) > _MAX_EXPANDED_BYTES:
                 raise PipelineError(
                     "source_too_large", "Expanded Office document exceeds 128 MiB"
                 )
@@ -45,13 +66,21 @@ def _office(snapshot: Snapshot) -> Parsed:
     try:
         if snapshot.format == "docx":
             from docx import Document
+            from docx.opc.exceptions import PackageNotFoundError
             from docx.table import Table
 
-            document = Document(stream)
+            try:
+                document = Document(stream)
+            # 各库对"合法 ZIP 但缺 OOXML 部件"抛裸 KeyError,与 BadZipFile
+            # 一并归为 source_invalid。
+            except (zipfile.BadZipFile, KeyError, PackageNotFoundError) as error:
+                raise PipelineError(
+                    "source_invalid", "Office document is not a valid docx"
+                ) from error
             assets = []
             for i, element in enumerate(document.iter_inner_content(), 1):
                 if isinstance(element, Table):
-                    _table_rows(
+                    render_table_rows(
                         [[cell.text for cell in row.cells] for row in element.rows],
                         builder,
                         lambda row, table=i: {
@@ -66,7 +95,7 @@ def _office(snapshot: Snapshot) -> Parsed:
                     prefix = f"{'#' * level} " if level else ""
                     locator = {"type": "docx", "paragraph": i}
                     builder.add(prefix + element.text + "\n\n", locator)
-                    for blip in element._element.xpath(".//a:blip"):
+                    for blip in _iter_docx_images(element):
                         relation = blip.get(
                             "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
                         )
@@ -85,13 +114,24 @@ def _office(snapshot: Snapshot) -> Parsed:
             return builder.parsed(assets)
         if snapshot.format == "xlsx":
             from openpyxl import load_workbook
+            from openpyxl.utils.exceptions import InvalidFileException
 
-            book = load_workbook(stream, read_only=True, data_only=True)
+            try:
+                book = load_workbook(stream, read_only=True, data_only=True)
+            # openpyxl 对"合法 ZIP 但缺 OOXML 部件"同样抛裸 KeyError。
+            except (zipfile.BadZipFile, KeyError, InvalidFileException) as error:
+                raise PipelineError(
+                    "source_invalid", "Office document is not a valid xlsx"
+                ) from error
             try:
                 for sheet in book.worksheets:
                     builder.add(f"## {sheet.title}\n\n")
                     rows = []
                     for row in sheet.values:
+                        # 16384 是 Excel 单表的列上限;200 万为累计单元格渲染
+                        # 预算:read_only 模式行宽来自 used range,可能含大量
+                        # 空尾列,不设预算会把 Markdown 撑爆,超限显式报
+                        # source_too_large。
                         if (
                             len(row) > 16384
                             or (len(rows) + 1) * max(len(row), 1) > 2_000_000
@@ -100,7 +140,7 @@ def _office(snapshot: Snapshot) -> Parsed:
                                 "source_too_large", "Worksheet exceeds the cell limit"
                             )
                         rows.append(list(row))
-                    _table_rows(
+                    render_table_rows(
                         rows,
                         builder,
                         lambda row, sheet_name=sheet.title: {
@@ -115,14 +155,23 @@ def _office(snapshot: Snapshot) -> Parsed:
         else:
             from pptx import Presentation
             from pptx.enum.shapes import MSO_SHAPE_TYPE
+            from pptx.exc import PackageNotFoundError
 
+            try:
+                presentation = Presentation(stream)
+            # 各库对"合法 ZIP 但缺 OOXML 部件"抛裸 KeyError,与 BadZipFile
+            # 一并归为 source_invalid。
+            except (zipfile.BadZipFile, KeyError, PackageNotFoundError) as error:
+                raise PipelineError(
+                    "source_invalid", "Office document is not a valid pptx"
+                ) from error
             assets = []
-            for i, slide in enumerate(Presentation(stream).slides, 1):
+            for i, slide in enumerate(presentation.slides, 1):
                 title = slide.shapes.title
                 for j, shape in enumerate(slide.shapes, 1):
                     locator = {"type": "pptx", "page": i, "shape": j}
                     if shape.has_table:
-                        _table_rows(
+                        render_table_rows(
                             [
                                 [cell.text for cell in row.cells]
                                 for row in shape.table.rows
@@ -131,6 +180,8 @@ def _office(snapshot: Snapshot) -> Parsed:
                             lambda row, location=locator: {**location, "row": row},
                         )
                     elif shape.has_text_frame:
+                        # python-pptx 每次访问都返回新的 Shape 代理对象,不能用
+                        # is 判等;同一占位符只能靠 shape_id 识别,命中即为标题。
                         prefix = (
                             "## "
                             if title is not None and shape.shape_id == title.shape_id

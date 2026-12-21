@@ -14,11 +14,24 @@ from functools import partial
 from hashlib import sha256
 from itertools import accumulate
 from pathlib import PurePosixPath
-from threading import Lock
 from urllib.parse import unquote, urljoin, urlsplit
 
 from .fetch import Download
-from .markdown_links import ImageReference, code_spans, image_references
+from .markdown_links import (
+    ImageReference,
+    code_spans,
+    image_references,
+    math_spans,
+)
+from .tables import (
+    ROW,
+    TABLE,
+    add_retained_table,
+    first_table,
+    render_table_rows,
+    retained_table,
+    table_rows,
+)
 from .text import normalize_document_text
 from .types import Asset, Parsed, Parser, PipelineError, Snapshot, SourceBlock
 
@@ -48,6 +61,11 @@ _MIMES = {
 
 
 def canonical_format(value: str) -> str:
+    """把 MIME 类型或扩展名统一为规范格式名。
+
+    已知 MIME 直接映射为扩展名，别名表修正同义写法；未登记的名字
+    小写返回，MIME 形式取斜杠后的子类型。
+    """
     name = value.strip().lower().lstrip(".")
     return _MIMES.get(name) or _FORMAT_ALIASES.get(
         name.rsplit("/", 1)[-1], name.rsplit("/", 1)[-1]
@@ -55,6 +73,11 @@ def canonical_format(value: str) -> str:
 
 
 def detect_format(download: Download, url: str) -> str:
+    """判定下载原件的格式名。
+
+    依次尝试文件头魔数、已知 MIME 类型、文件名或 URL 路径后缀，
+    均未命中时以 media_type 兜底。
+    """
     for signature, fmt in (
         (b"%PDF-", "pdf"),
         (b"\x89PNG\r\n\x1a\n", "png"),
@@ -88,6 +111,12 @@ _CJK_IDEOGRAPH = re.compile(r"[\u3400-\u9fff]")
 
 
 def decode(data: bytes, *, html: bool = False) -> str:
+    """把原件字节解码为文本，按 BOM、UTF-8、声明编码依次尝试。
+
+    html 为真时先在头部 4KB 内查找 charset 声明；无 BOM 且非 UTF-8
+    时优先按 gb18030 严格解码且要求结果含汉字，最后以 cp1252
+    替换式兜底，避免中文被静默替换入库。
+    """
     if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         return data.decode("utf-32")
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -119,11 +148,13 @@ class MarkdownBuilder:
     """追加 Markdown 片段，同时为带定位的片段记录输出区间。"""
 
     def __init__(self) -> None:
+        """初始化空的输出片段、定位区间列表与当前偏移。"""
         self.parts: list[str] = []
         self.blocks: list[SourceBlock] = []
         self.offset = 0
 
     def add(self, text: str, locator: dict | None = None) -> None:
+        """追加一段 Markdown 文本并推进偏移，带定位的非空文本登记区间。"""
         end = self.offset + len(text)
         if text and locator:
             self.blocks.append(SourceBlock((self.offset, end), locator))
@@ -131,10 +162,12 @@ class MarkdownBuilder:
         self.offset = end
 
     def parsed(self, assets: Iterable[Asset] = ()) -> Parsed:
+        """拼接全部片段，连同资产与登记的来源区间构造 Parsed 返回。"""
         return Parsed("".join(self.parts), tuple(assets), tuple(self.blocks))
 
 
 def _line_text(markdown: str, kind: str) -> Parsed:
+    """按行拆分文本，为每一行登记行号定位后返回 Parsed。"""
     builder = MarkdownBuilder()
     for line_number, match in enumerate(
         re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", markdown), 1
@@ -143,36 +176,12 @@ def _line_text(markdown: str, kind: str) -> Parsed:
     return builder.parsed()
 
 
-def _cell(value: object) -> str:
-    return (
-        str(value if value is not None else "")
-        .replace("|", r"\|")
-        .replace("\n", "<br>")
-        .replace("\r", "")
-    )
-
-
-def _table_rows(
-    rows: list[list],
-    builder: MarkdownBuilder,
-    locator: Callable[[int], dict],
-    *,
-    header: bool = True,
-) -> None:
-    width = max(map(len, rows), default=0)
-    if not width:
-        return
-    if not header:
-        builder.add("| " + " | ".join([""] * width) + " |\n")
-        builder.add("| " + " | ".join(["---"] * width) + " |\n")
-    for i, row in enumerate(rows, 1):
-        cells = [_cell(value) for value in row] + [""] * (width - len(row))
-        builder.add("| " + " | ".join(cells) + " |\n", locator(i))
-        if header and i == 1:
-            builder.add("| " + " | ".join(["---"] * width) + " |\n")
-
-
 def _read_text(snapshot: Snapshot) -> Parsed:
+    """解析文本类快照，返回带定位的 Parsed。
+
+    CSV 逐行渲染为管道表并登记行定位，JSON 重新缩进后登记整段
+    区间，其余格式逐行登记行号；解析失败抛出 source_invalid。
+    """
     text = decode(snapshot.data)
     if snapshot.format == "csv":
         builder = MarkdownBuilder()
@@ -184,7 +193,7 @@ def _read_text(snapshot: Snapshot) -> Parsed:
             raise PipelineError(
                 "source_invalid", f"CSV document could not be parsed: {error}"
             ) from error
-        _table_rows(rows, builder, lambda row: {"type": "csv", "row": row})
+        render_table_rows(rows, builder, lambda row: {"type": "csv", "row": row})
         return builder.parsed()
     if snapshot.format == "json":
         try:
@@ -200,6 +209,7 @@ def _read_text(snapshot: Snapshot) -> Parsed:
 
 
 def _image(snapshot: Snapshot) -> Parsed:
+    """把图片快照登记为资产，正文只留一个指向该资产的图片引用。"""
     key = "image-1"
     media = (
         mimetypes.guess_type(f"file.{snapshot.format}")[0] or "application/octet-stream"
@@ -210,18 +220,6 @@ def _image(snapshot: Snapshot) -> Parsed:
         (Asset(key, snapshot.data, media, location=(locator,)),),
     )
 
-
-
-
-# 表格保留与归一化复用 HTML 解析的内部实现;html_parser 只依赖本模块
-# 上方已定义的契约与助手,此处导入不会形成加载环。
-from .html_parser import (  # noqa: E402
-    _ROW,
-    _TABLE,
-    _rows,
-    first_table,
-    retained_table,
-)
 
 
 @dataclass(frozen=True)
@@ -240,6 +238,7 @@ class Edit:
 
 
 def _coalesce(blocks: Iterable[SourceBlock]) -> tuple[SourceBlock, ...]:
+    """合并同一来源定位下相交或相邻的区间，返回按跨度排序的元组。"""
     by_locator: dict[str, list[SourceBlock]] = {}
     for block in blocks:
         by_locator.setdefault(json.dumps(block.locator, sort_keys=True), []).append(
@@ -269,6 +268,7 @@ def apply_edits(parsed: Parsed, edits: Iterable[Edit]) -> Parsed:
     cursor = 0
 
     def overlaps(start: int, end: int) -> list[SourceBlock]:
+        """返回与 [start, end) 相交的来源块，游标随区间推进增量维护。"""
         nonlocal cursor, active
         active = [block for block in active if block.span[1] > start]
         while cursor < len(blocks) and blocks[cursor].span[0] < end:
@@ -278,6 +278,7 @@ def apply_edits(parsed: Parsed, edits: Iterable[Edit]) -> Parsed:
         return active
 
     def original(start: int, end: int) -> None:
+        """把区间原文追加到输出，并把相交来源块映射到输出坐标。"""
         markdown.append(parsed.markdown[start:end])
         if start == end:
             return
@@ -330,14 +331,22 @@ def apply_edits(parsed: Parsed, edits: Iterable[Edit]) -> Parsed:
 
 
 def _outside_code(markdown: str) -> Iterable[tuple[int, int]]:
+    """产出全文中代码与数学区间之外的 (起, 止) 子区间。"""
+    # 围栏/行内代码与 $$ 数学区间一并排除;两来源可能重叠或嵌套(如数学块
+    # 内的行内代码),按起点排序后合并,与切块的受保护区间语义一致。
+    excluded = sorted([*code_spans(markdown), *math_spans(markdown)])
     cursor = 0
-    for start, end in code_spans(markdown):
+    for start, end in excluded:
+        if end <= cursor:
+            continue
+        start = max(start, cursor)
         yield cursor, start
         cursor = end
     yield cursor, len(markdown)
 
 
 def _markdown_images(markdown: str) -> Iterable[ImageReference]:
+    """收集正文中的图片引用，代码与数学区间内的引用一律跳过。"""
     if "![" in markdown:
         for start, end in _outside_code(markdown):
             yield from image_references(markdown, start, end)
@@ -359,25 +368,30 @@ def mask_image_references(markdown: str) -> str:
 
 
 def _table_edits(markdown: str) -> Iterable[Edit]:
+    """为正文中的每个表格生成规范化替换编辑，产出 Edit 序列。
+
+    含合并单元格的表格整段保留原 HTML，无有效行的表格跳过，
+    其余重新渲染为管道表，并登记新旧行区间的映射。
+    """
     matches = (
         match
         for start, end in _outside_code(markdown)
-        for match in _TABLE.finditer(markdown, start, end)
+        for match in TABLE.finditer(markdown, start, end)
     )
     for match in matches:
         raw = match[0]
         table = first_table(raw)
         if table is None:
             continue
-        rows, merged, header = _rows(table)
+        rows, merged, header = table_rows(table)
         builder = MarkdownBuilder()
         if merged:
             add_retained_table(retained_table(raw), builder, lambda row: {"row": row})
         elif rows:
-            _table_rows(rows, builder, lambda row: {"row": row}, header=header)
+            render_table_rows(rows, builder, lambda row: {"row": row}, header=header)
         else:
             continue
-        old_rows = list(_ROW.finditer(raw))
+        old_rows = list(ROW.finditer(raw))
         mappings = (
             tuple(
                 (match.start() + old.start(), match.start() + old.end(), *new.span)
@@ -425,6 +439,12 @@ def normalize(
     generated_limit = max_bytes if generated_max_bytes is None else generated_max_bytes
 
     def add_asset(asset: Asset) -> None:
+        """登记解析器产出的资产并维护引用映射。
+
+        校验 key 合法性与字节数上限，生成型扫描页单独限额；同一
+        key 重复登记要求内容一致，否则抛出 invalid_asset。定位按
+        key 合并去重，引用映射 refs 同步更新。
+        """
         if not re.fullmatch(r"[A-Za-z0-9._~-]+", asset.key):
             raise PipelineError("invalid_asset", "Asset key must be URL-safe")
         limit = generated_limit if asset.kind == "scanned_page" else max_bytes
@@ -469,6 +489,9 @@ def normalize(
             if target.startswith("data:image/"):
                 header, _, data = target.partition(",")
                 try:
+                    # base64 每 3 字节编码为 4 字符,(max_bytes+2)//3*4 即
+                    # max_bytes 字节编码后的长度上限;先按长度拒绝超大 data URI
+                    # 再严格解码,避免无效负载先占内存。
                     if (
                         not header.endswith(";base64")
                         or len(data) > (max_bytes + 2) // 3 * 4
@@ -521,6 +544,7 @@ class EvidenceResolver:
     """查找与块区间相交的来源片段，并标记未覆盖的正文。"""
 
     def __init__(self, parsed: Parsed) -> None:
+        """保存原文与按起点排序的来源块，并预计算前缀最大结束点。"""
         self.markdown = parsed.markdown
         self.blocks = sorted(parsed.source_blocks, key=lambda block: block.span)
         self.starts = [block.span[0] for block in self.blocks]
@@ -528,12 +552,18 @@ class EvidenceResolver:
         self.ends = list(accumulate((block.span[1] for block in self.blocks), max))
 
     def overlaps(self, span: tuple[int, int]) -> Iterable[SourceBlock]:
+        """用二分定位候选范围，产出与给定区间相交的来源块。"""
         start, end = span
         for i in range(bisect_right(self.ends, start), bisect_left(self.starts, end)):
             if self.blocks[i].span[1] > start:
                 yield self.blocks[i]
 
     def evidence(self, span: tuple[int, int], revision: int) -> list[dict]:
+        """生成区间内的证据条目，含修订号、定位、交集原文与 partial 标记。
+
+        partial 为真表示区间内存在未被来源块覆盖的非空白文字，
+        即证据可能不完整。
+        """
         start, end = span
         parts = sorted(
             (
@@ -564,23 +594,20 @@ _FACADE_NAMES = {
     "parse_pdf": "parse_pdf",
     "PdfOcrBlock": "PdfOcrBlock",
     "pdf_page_kind": "pdf_page_kind",
-    "_pdf_needs_ocr": "_pdf_needs_ocr",
-    "add_retained_table": "add_retained_table",
 }
 
 
 def __getattr__(name: str):
+    """把旧导入路径转发到 pdf_parser 模块，未登记的名字抛出 AttributeError。"""
     target = _FACADE_NAMES.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    if name == "add_retained_table":
-        from .html_parser import add_retained_table
-        return add_retained_table
     from . import pdf_parser
     return getattr(pdf_parser, name)
 
 
 def _load_parsers() -> tuple[Parser, ...]:
+    """延迟导入各格式解析器并返回内置解析器元组，避免与解析器模块成环。"""
     # 延迟加载各解析器模块,避免 parsing(契约层)与解析器互相依赖成环。
     from .html_parser import _html
     from .office_parser import _office
@@ -603,5 +630,6 @@ def _load_parsers() -> tuple[Parser, ...]:
 
 
 def builtin_parsers() -> tuple[Parser, ...]:
+    """返回全部内置解析器，按格式与版本供解析入口分发。"""
     return _load_parsers()
 
