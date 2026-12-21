@@ -7,7 +7,6 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langgraph.types import Command, Interrupt
 from pydantic import BaseModel
 
-
 _SENSITIVE_KEYS = {
     "apikey",
     "authorization",
@@ -112,6 +111,8 @@ def redact_json(value):
         except ValueError:
             return value
         redacted = payload(parsed)
+        # 只有确实脱敏了内容才重新序列化,未命中的 JSON 字符串保持原样,
+        # 避免键序/空白被规范化造成无意义的输出差异。
         if redacted != parsed:
             return json.dumps(redacted, ensure_ascii=False)
     return value

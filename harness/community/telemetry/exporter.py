@@ -5,8 +5,6 @@ from base64 import b64encode
 from contextlib import ExitStack, contextmanager
 from os import getenv
 
-from opentelemetry import trace
-
 _LOGGER = logging.getLogger(__name__)
 _SCOPE = "agent-harness"
 
@@ -29,6 +27,7 @@ def _langfuse_trace_options():
         "endpoint": f"{base_url.rstrip('/')}/api/public/otel/v1/traces",
         "headers": {
             "Authorization": f"Basic {credentials}",
+            # Langfuse 直连要求的接入协议版本头,与服务端解析格式对应;升级端点时需同步更新。
             "x-langfuse-ingestion-version": "4",
         },
     }
@@ -77,6 +76,8 @@ def open_otlp_telemetry(
         resource = resource.merge(Resource({"service.name": _SCOPE}))
 
     with ExitStack() as stack:
+        # shutdown_on_exit=False 关闭 SDK 的全局 atexit 注册,改由 ExitStack
+        # 在上下文退出时确定性 shutdown,避免进程退出时重复关闭。
         tp = TracerProvider(resource=resource, shutdown_on_exit=False)
         stack.callback(tp.shutdown)
         lp = LoggerProvider(resource=resource, shutdown_on_exit=False)
@@ -108,6 +109,8 @@ def open_otlp_telemetry(
                 "OTEL_EXPORTER_OTLP_PROTOCOL", protocol
             )
             # 本模块只装配 HTTP/protobuf 形式的导出器,其他协议一律告警后跳过。
+            # 带 Langfuse 直连选项(options 非空)时,跳过协议检查与通用端点推导:
+            # 其选项自带完整 endpoint,且端点固定为 OTLP/HTTP。
             if not options and signal_protocol != "http/protobuf":
                 _LOGGER.warning(
                     "Harness OTLP %s exporter requires http/protobuf", signal.lower()

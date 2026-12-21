@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
@@ -59,6 +60,8 @@ class SessionTelemetryTests(IsolatedAsyncioTestCase):
             """Find the document."""
             return "found"
 
+        # 末尾断言 metadata 仍是同一对象且内容不变,钉住:插桩读取工具元数据
+        # 做来源分类时不得替换或改写 lookup.metadata,否则宿主侧会被污染。
         inherited = {"owner": "fixture"}
         lookup.metadata = inherited
         models = {
@@ -247,6 +250,38 @@ class SessionTelemetryTests(IsolatedAsyncioTestCase):
                 workflow.add_edge(START, "run_agent")
                 await workflow.compile().ainvoke({"messages": [("user", "test")]})
         self.assertEqual(observed, [[("model",)], [("model",)]])
+
+    async def test_explicit_none_and_default_stream_mode_still_instrument(self):
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        spans = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(spans))
+        model = RecordingModel(responses=[AIMessage(content="Done")])
+        with open_execution(
+            create_agent(model),
+            limits={},
+            tracer=provider.get_tracer("test"),
+            logger=None,
+        ) as graph:
+            # 显式 None 视同缺省,必须经插桩路径:模型被调用且产生根 Span。
+            result = await graph.ainvoke(
+                {"messages": [("user", "Hi")]}, stream_mode=None
+            )
+            self.assertEqual(result["messages"][-1].content, "Done")
+            # 显式默认值同样经插桩(修复前会以重复关键字参数崩溃)。
+            result = graph.invoke({"messages": [("user", "Hi")]}, stream_mode="values")
+            self.assertEqual(result["messages"][-1].content, "Done")
+        self.assertEqual(len(model.requests), 2)
+        self.assertEqual(
+            len(
+                [
+                    span
+                    for span in spans.get_finished_spans()
+                    if span.name == "harness.agent.run"
+                ]
+            ),
+            2,
+        )
 
     async def test_nested_stream_observes_its_own_namespace(self):
         provider = TracerProvider()
@@ -729,3 +764,115 @@ class RedactionUnitTests(IsolatedAsyncioTestCase):
         )
         # 正常工具调用的参数结构保留。
         self.assertEqual(payload[1]["tool_calls"][0]["args"], {"q": 1})
+
+
+class _RecordingLogger:
+    """记录 emit 调用的假 Logger,供事件断言。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def emit(self, **kwargs):
+        self.calls.append(kwargs)
+
+
+class _ExplodingMapping(Mapping):
+    """isinstance Mapping 但任何读取都抛错的载荷,模拟观测路径内部故障。"""
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        yield "boom"
+
+    def __getitem__(self, key):
+        raise RuntimeError("boom")
+
+
+class CaptureIsolationTests(IsolatedAsyncioTestCase):
+    """钉住 D4-004/D4-005 修复行为:采集异常只降级、capture_failed 限频上报。"""
+
+    def _telemetry(self, logger, provider):
+        from harness.community.telemetry import ExecutionTelemetry
+
+        return ExecutionTelemetry(
+            provider.get_tracer("test"), logger, "writer", {"messages": []}, {}
+        )
+
+    def test_observe_update_failure_is_isolated_and_rate_limited(self):
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        logger = _RecordingLogger()
+        telemetry = self._telemetry(logger, provider)
+        # 观测失败不向外传播,且发出 capture_failed 事件(负初值保证首次必上报)。
+        telemetry.observe_update(_ExplodingMapping())
+        telemetry.observe_update(_ExplodingMapping())
+        self.assertEqual(
+            [call["event_name"] for call in logger.calls],
+            ["harness.run.started", "harness.telemetry.capture_failed"],
+        )
+        (event,) = [
+            call
+            for call in logger.calls
+            if call["event_name"] == "harness.telemetry.capture_failed"
+        ]
+        self.assertEqual(event["attributes"]["harness.capture.stage"], "observe_update")
+        self.assertEqual(event["attributes"]["harness.capture.error"], "RuntimeError")
+
+    async def test_astream_events_routes_through_instrumentation(self):
+        # 钉住 astream_events 仅经 self.astream 消费事件的假设:预算与遥测
+        # 必须生效(见 execution.py 兼容垫片区注释),上游改变消费路径时先在这里失败。
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        spans = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(spans))
+        model = RecordingModel(responses=[AIMessage(content="Done")])
+        with open_execution(
+            create_agent(model),
+            limits={},
+            tracer=provider.get_tracer("test"),
+            logger=None,
+        ) as graph:
+            events = [
+                event
+                async for event in graph.astream_events(
+                    {"messages": [("user", "Hi")]}, version="v2"
+                )
+            ]
+        self.assertTrue(events)
+        self.assertEqual(len(model.requests), 1)
+        self.assertTrue(
+            any(
+                span.name == "harness.agent.run"
+                for span in spans.get_finished_spans()
+            )
+        )
+
+    def test_oversize_output_is_truncated_with_bounded_preview(self):
+        from uuid import uuid4
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        telemetry = self._telemetry(_RecordingLogger(), provider)
+        run_id = uuid4()
+        telemetry.on_tool_start(
+            {"name": "report"}, "", run_id=run_id, parent_run_id=telemetry.callback_id
+        )
+        # JSON 序列化 + UTF-8 编码后远超 16 KiB 的工具输出。
+        telemetry.on_tool_end({"text": "字" * 20000}, run_id=run_id)
+        (tool_span,) = exporter.get_finished_spans()
+        self.assertEqual(tool_span.name, "harness.tool.call")
+        self.assertEqual(
+            tool_span.attributes["harness.payload.output.status"], "truncated"
+        )
+        self.assertEqual(
+            tool_span.attributes["harness.payload.output.reason"],
+            "inline_limit_exceeded",
+        )
+        self.assertGreater(
+            tool_span.attributes["harness.payload.output.size_bytes"], 16384
+        )
+        preview = tool_span.attributes["langfuse.observation.output"]
+        self.assertLessEqual(len(preview.encode("utf-8")), 16384)
