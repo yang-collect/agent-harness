@@ -9,13 +9,12 @@ from time import monotonic, time_ns
 from uuid import uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import BaseMessage, ToolMessage
 from langgraph.errors import GraphInterrupt
-from langgraph.types import Command, Interrupt
+from langgraph.types import Command
 from opentelemetry import trace
 from opentelemetry._logs import Logger, SeverityNumber
 from opentelemetry.context import Context
-from pydantic import BaseModel
 
 from harness._internal import (
     LC_AGENT_NAME_METADATA_KEY,
@@ -24,7 +23,6 @@ from harness._internal import (
     MCP_SERVER_METADATA_KEY,
     MCP_TOOL_METADATA_KEY,
     REQUEST_ID_CONFIG_KEY,
-    SUBAGENT_RUN_METADATA_KEY,
     TOOL_SOURCE_MCP,
     TOOL_SOURCE_METADATA_KEY,
     TOOL_SOURCE_TOOL,
@@ -34,7 +32,7 @@ from harness.limits import CallBudget, CallLimitExceededError
 from harness.mcp import MCPToolError
 from harness.usage import TokenUsageCallbackHandler
 
-from .redaction import payload, redact_json
+from .redaction import payload
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,14 +87,12 @@ def _bounded_messages(messages):
         return messages
     history = messages[0]
     if len(history) <= _CHAT_INPUT_HEAD + _CHAT_INPUT_TAIL:
-        return messages[0] if len(messages) == 1 else messages
+        return history
     dropped = len(history) - _CHAT_INPUT_HEAD - _CHAT_INPUT_TAIL
     return [
-        [
-            {"dropped_history_messages": dropped},
-            *history[:_CHAT_INPUT_HEAD],
-            *history[-_CHAT_INPUT_TAIL:],
-        ]
+        {"dropped_history_messages": dropped},
+        *history[:_CHAT_INPUT_HEAD],
+        *history[-_CHAT_INPUT_TAIL:],
     ]
 
 
@@ -140,6 +136,14 @@ class ExecutionTelemetry(BaseCallbackHandler):
         *,
         budget: CallBudget | None = None,
     ):
+        """初始化遥测状态并启动本次执行的根 Span。
+
+        复用 config 中的 run_id（否则生成新的）作为根回调 ID，把 run、thread、
+        turn 等标识同时写入 harness.* 与 langfuse.* 属性；根 Span 用全新
+        Context 启动，不挂到调用方的活跃 Span 上，外部上下文仅以 Link 关联。
+        记录输入载荷并发出 harness.run.started 事件，从中断恢复时（输入为
+        Command(resume=...)）额外记录被恢复的中断 ID。
+        """
         self._tracer = tracer
         self._logger = logger
         self._name = name
@@ -149,7 +153,8 @@ class ExecutionTelemetry(BaseCallbackHandler):
         self._parents = {}
         self._partial = {}
         self._partial_overflow = set()
-        self._last_capture_failed = 0.0
+        # 负初值保证进程刚启动时(monotonic 尚小)首次采集失败也能上报。
+        self._last_capture_failed = -_CAPTURE_FAILED_INTERVAL_SECONDS
         self._budget = budget
         self._model_runs = set()
         self._reported_model_blocks = set()
@@ -301,6 +306,12 @@ class ExecutionTelemetry(BaseCallbackHandler):
     def on_chain_start(
         self, serialized, inputs, *, run_id, parent_run_id=None, metadata=None, **kwargs
     ):
+        """登记 chain 的谱系；工具之下带 Subagent 标记的委派链单独开 Span。
+
+        委派判定复用共享谱系模块（self._usage）的结论，与用量归属同一实现；
+        判定为委派时以 harness.agent.delegate 开启 agent Span，普通 chain
+        只记录父子关系。
+        """
         # 委派判定由共享谱系模块给出,与用量归属同一实现。
         delegated = self._usage.on_chain_start(
             serialized,
@@ -323,6 +334,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
                 )
 
     def on_chain_end(self, outputs, *, run_id, **kwargs):
+        """结束 chain：根链的输出先暂存，其余按提取结果收尾对应 Span。"""
         self._usage.on_chain_end(run_id=run_id)
         with self._lock:
             if run_id == self.callback_id:
@@ -332,6 +344,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
                 self._end(run_id, self._result(outputs))
 
     def on_chain_error(self, error, *, run_id, **kwargs):
+        """chain 出错时结束对应 Span，并以 error 结果标记。"""
         self._usage.on_chain_error(run_id=run_id)
         with self._lock:
             self._end(run_id, error=error)
@@ -348,6 +361,11 @@ class ExecutionTelemetry(BaseCallbackHandler):
         tool_call_id=None,
         **kwargs,
     ):
+        """开启一次工具调用的 Span，并累计工具调用次数。
+
+        工具名从 serialized 提取（失败不影响 Span 创建），来源与 MCP 服务器、
+        工具名等属性均读装配期写入的 metadata；存在 tool_call_id 时一并记录。
+        """
         self._usage.on_tool_start(
             serialized, input_str, run_id=run_id, metadata=metadata
         )
@@ -390,6 +408,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
             )
 
     def on_tool_end(self, output, *, run_id, **kwargs):
+        """工具正常返回时收尾 Span；以错误 ToolMessage 结束同样标记 error。"""
         self._usage.on_tool_end(run_id=run_id)
         with self._lock:
             # 工具以错误结果正常返回时,Span 同样标记为 error。
@@ -402,6 +421,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
             )
 
     def on_tool_error(self, error, *, run_id, **kwargs):
+        """工具抛错时收尾 Span；MCP 工具错误额外标注错误类别。"""
         self._usage.on_tool_error(run_id=run_id)
         with self._lock:
             if (
@@ -421,6 +441,11 @@ class ExecutionTelemetry(BaseCallbackHandler):
         metadata=None,
         **kwargs,
     ):
+        """开启一次模型调用的 Span，并登记模型 run 供用量与预算统计。
+
+        输入按首条加最近若干条消息截断，控制长对话的序列化成本；摘要
+        Middleware 发起的调用在属性中标记 purpose 为 summarization。
+        """
         self._usage.on_chat_model_start(
             serialized,
             messages,
@@ -446,6 +471,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
             )
 
     def on_llm_new_token(self, token, *, run_id, chunk=None, **kwargs):
+        """累积流式增量，作为最终响应缺席时 Span 输出的兜底。"""
         self._usage.on_llm_new_token(token, run_id=run_id, chunk=chunk)
         with self._lock:
             if run_id in self._steps:
@@ -454,6 +480,7 @@ class ExecutionTelemetry(BaseCallbackHandler):
                 self._append_partial(run_id, value)
 
     def on_stream_event(self, event, *, run_id, **kwargs):
+        """收集 content-block 形态的流式事件，同样累积为部分输出。"""
         if event.get("event") not in {"content-block-start", "content-block-delta"}:
             return
         with self._lock:
@@ -469,14 +496,21 @@ class ExecutionTelemetry(BaseCallbackHandler):
             chunks.append(value)
 
     def on_llm_end(self, response, *, run_id, **kwargs):
+        """模型调用正常结束：补齐缓存、模型名与 Token 用量后收尾 Span。"""
         self._usage.on_llm_end(response, run_id=run_id)
         self._finish_model(run_id, response)
 
     def on_llm_error(self, error, *, run_id, response=None, **kwargs):
+        """模型调用失败时收尾 Span；预算拦截的调用会标记为 blocked。"""
         self._usage.on_llm_error(error, run_id=run_id, response=response)
         self._finish_model(run_id, response, error)
 
     def _record_blocked_model(self, run_id, error, span=None):
+        """把被预算拦截的模型调用上报为 harness.limit.blocked 事件。
+
+        同一 run 只上报一次；携带预算维度与上限值，span 存在时直接在其上
+        标注属性，否则事件落在根 Span 上。
+        """
         if run_id in self._reported_model_blocks:
             return
         self._reported_model_blocks.add(run_id)
@@ -503,6 +537,10 @@ class ExecutionTelemetry(BaseCallbackHandler):
         """结束一次模型调用的 Span,补齐缓存命中、模型名与 Token 用量等属性。"""
         with self._lock:
             span = self._steps.get(run_id)
+            # 预算拦截的调用不会有正常响应:CallBudget 在模型启动阶段抛出
+            # CallLimitExceededError,LangChain 随后以 on_llm_error(response=None)
+            # 收尾;因此「响应缺席且属于模型 run」时改查预算的 blocked 记录,
+            # 把 Span 标记为 blocked 而非 error。
             if (
                 self._budget is not None
                 and run_id in self._model_runs
@@ -581,6 +619,13 @@ class ExecutionTelemetry(BaseCallbackHandler):
             self._capture_failed("observe_update", error)
 
     def _observe(self, data):
+        """从图状态更新中提取中断与工具错误，去重后上报为根 Span 事件。
+
+        __interrupt__ 条目上报为 harness.interrupt.raised；遍历各节点的消息
+        更新，status 为 error 的 ToolMessage 按是否携带 call_limit 元数据，
+        分别上报为预算拦截（harness.limit.blocked）或工具错误结果事件，
+        同一中断与同一工具错误都只上报一次。
+        """
         for item in data.get("__interrupt__", ()):
             # 同一中断只上报一次。
             if item.id not in self._interrupts:
@@ -671,6 +716,9 @@ class ExecutionTelemetry(BaseCallbackHandler):
             )
             for run_id, rejection in blocked.items():
                 self._record_blocked_model(run_id, rejection)
+            # 汇总实际执行的模型调用数:从发起过 start 的 run 中剔除被预算拦截的,
+            # 再与预算准入集求交集,兜底 handler 链中断导致 run 既未被拦截
+            # 也未被准入的残缺情形,确保只统计 CallBudget 明确放行的调用。
             model_runs = self._model_runs - blocked.keys()
             if self._budget is not None:
                 model_runs &= self._budget.admitted_model_calls()
