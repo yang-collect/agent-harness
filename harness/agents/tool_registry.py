@@ -37,6 +37,12 @@ def resolve_tools(
     path: Path,
     injected_names: Collection[str],
 ) -> dict[str, ToolRegistration]:
+    """把 Agent 配置中的工具别名解析为注册表，并做冲突与引用校验。
+
+    按配置顺序登记普通工具与原生 MCP 工具引用：工具实际名冲突（含与中间件
+    预留名冲突）与 MCP 别名重复都会抛出 ConfigError；最后校验 tool_history
+    各分组引用的工具名均已注册。返回别名到 ToolRegistration 的映射。
+    """
     if unknown := sorted(set(config.mcp_tools) - set(config.tools)):
         raise ConfigError(f"{path}: mcp_tools: inactive tool aliases {unknown!r}")
     mcp_aliases = set(config.mcp_tools)
@@ -95,6 +101,12 @@ def resolve_tools(
 def _resolve_mcp_references(
     config: AgentConfig, settings: GlobalConfig, path: Path
 ) -> list[MCPToolReference]:
+    """把 mcp 配置解析为 MCPToolReference 列表，并校验引用合法性。
+
+    服务器必须已注册在全局配置中；字符串形式的选择自动生成 server__tool
+    形式的别名，超出合法字符集时要求显式指定别名；同一服务器下重复引用
+    同一远程工具也会报错。
+    """
     references = []
     for server, selections in config.mcp.items():
         if server not in settings.mcp_servers:
@@ -123,6 +135,12 @@ def bind_tools(
     native_tools: Mapping[MCPToolReference, BaseTool],
     path: Path,
 ) -> list[BaseTool]:
+    """把注册表绑定成可执行的工具列表，并写入来源与 MCP 遥测元数据。
+
+    MCP 引用取自连接成功后的 native_tools，普通函数经 tool 装饰器转换；每个
+    工具副本的 metadata 标记来源，MCP 工具额外带上服务器与工具名，非 MCP
+    工具则移除这两项，避免复用底层对象时残留旧标记。
+    """
     tools = []
     for registration in registrations.values():
         binding = registration.binding

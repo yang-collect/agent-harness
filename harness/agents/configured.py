@@ -1,11 +1,8 @@
 """根据 Harness 的 YAML 配置组装 LangChain Agent。"""
 
 import asyncio
-import logging
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
-from dataclasses import dataclass
-from os import getenv
 from pathlib import Path
 from typing import Any
 
@@ -13,20 +10,12 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware
 from langchain.tools import BaseTool
 from langchain_core.language_models import BaseChatModel
-from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.store.base import BaseStore
 from langgraph.types import Checkpointer
 from opentelemetry._logs import Logger
 from opentelemetry.trace import Tracer
 
-from harness.config import (
-    AgentConfig,
-    ConfigError,
-    GlobalConfig,
-    ModelConfig,
-    load_agent_config,
-    load_global_config,
-)
+from harness.config import ConfigError, GlobalConfig
 from harness.limits import ToolCallBudgetMiddleware
 from harness.llm import ChatModelAdapter, create_chat_model
 from harness.mcp import MCPToolReference
@@ -42,47 +31,14 @@ from harness.middleware import (
 )
 from harness.skills import SkillRegistry
 from harness.skills.middleware import SkillsContext, SkillsMiddleware
-from harness.tools import calculate, create_docker_run_tool, current_time, string_length
 
-from .execution import AgentGraph
+from .definition import Definition, load_definition
 from .execution import AgentGraph, open_execution
 from .resources import prepare_resources
 from .subagents import SubagentsMiddleware, SubagentSpec
-from .tool_registry import RegisteredTool, ToolRegistration, bind_tools, resolve_tools
+from .tool_registry import RegisteredTool, bind_tools
 
 __all__ = ["aopen_agent", "open_agent"]
-
-# 内置工具与调用方注册的工具合并,后者可覆盖同名内置工具。
-_BUILTIN_TOOLS = {tool.name: tool for tool in (calculate, current_time, string_length)}
-_LOGGER = logging.getLogger(__name__)
-
-
-@dataclass
-class _Definition:
-    """读取并解析 YAML 配置后得到的单个 Agent 定义(含其 Subagent)。"""
-
-    path: Path
-    config: AgentConfig
-    model: ModelConfig
-    summary_model: ModelConfig | None
-    tools: dict[str, ToolRegistration]
-    approval_tool_names: list[str]
-    subagents: list[tuple[str, str, "_Definition"]]
-    # 中间件注入的预留工具名;装配自检用它核对实际注入的中间件集合。
-    injected_names: tuple[str, ...] = ()
-
-    @property
-    def native_mcp_tools(self) -> tuple[MCPToolReference, ...]:
-        return tuple(
-            registration.binding
-            for registration in self.tools.values()
-            if isinstance(registration.binding, MCPToolReference)
-        )
-
-    def walk(self) -> Iterator["_Definition"]:
-        yield self
-        for _, _, child in self.subagents:
-            yield from child.walk()
 
 
 @contextmanager
@@ -98,7 +54,7 @@ def open_agent(
     telemetry_logger: Logger | None = None,
 ) -> Iterator[AgentGraph]:
     """构建 Agent,并在上下文退出前保持已下载的 Skill 资源可用。"""
-    settings, definition = _load_definition(
+    settings, definition = load_definition(
         global_path, agent_path, tools, checkpointer
     )
     for item in definition.walk():
@@ -137,7 +93,7 @@ async def aopen_agent(
     global_settings 可复用调用方已从 global_path 加载的配置。
     """
     settings, definition = await asyncio.to_thread(
-        _load_definition,
+        load_definition,
         global_path,
         agent_path,
         tools,
@@ -161,6 +117,8 @@ async def aopen_agent(
             mcp_tools = await load_mcp_tools(
                 references, settings.mcp_servers, Path(global_path).resolve(), resources
             )
+        # 同步资源的关闭同样经由 _finish_sync_io 排入异步栈：栈回滚可能伴随取消，
+        # 在线程中完成 close 并等待其结束，避免清理被取消信号打断。
         sync_resources = ExitStack()
         resources.push_async_callback(_finish_sync_io, sync_resources.close)
         prepared = await _finish_sync_io(
@@ -182,6 +140,12 @@ async def aopen_agent(
 async def _finish_sync_io[Result](
     operation: Callable[..., Result], *args: Any
 ) -> Result:
+    """在线程中执行同步操作，并保证取消只在线程结束后才传播。
+
+    操作经 asyncio.to_thread 运行；await 期间收到取消时先记下取消请求，
+    继续等线程跑完（线程本身不可取消），随后重抛取消而非返回结果。
+    操作失败与挂起的取消并存时以取消为准，此时操作的异常会被丢弃。
+    """
     # 线程不能被取消。等待它停止访问资源栈之后，再传播调用方的取消。
     job = asyncio.create_task(asyncio.to_thread(operation, *args))
     cancellation = None
@@ -194,6 +158,8 @@ async def _finish_sync_io[Result](
             cancellation = error
         except Exception:
             if cancellation is not None:
+                # 操作失败与挂起的取消并存时以取消为准：外层已在放弃本次调用，
+                # 操作异常此时只会掩盖取消原因（排查时需知悉该异常会被丢弃）。
                 raise cancellation from None
             raise
         else:
@@ -202,44 +168,9 @@ async def _finish_sync_io[Result](
             return result
 
 
-def _load_definition(
-    global_path: str | Path,
-    agent_path: str | Path,
-    tools: Mapping[str, RegisteredTool] | None,
-    checkpointer: Checkpointer,
-    *,
-    global_settings: GlobalConfig | None = None,
-) -> tuple[GlobalConfig, _Definition]:
-    global_file = Path(global_path).resolve()
-    settings = global_settings
-    if settings is None:
-        settings = load_global_config(global_file)
-    definition = _read_agent(
-        Path(agent_path).resolve(),
-        settings,
-        global_file.parent,
-        {**_BUILTIN_TOOLS, **(tools or {})},
-    )
-    _validate_execution_scope(definition, is_subagent=False, checkpointer=checkpointer)
-    approved_routes = {
-        reference.route
-        for reference in definition.native_mcp_tools
-        if reference.alias in definition.approval_tool_names
-    }
-    for _, _, child in definition.subagents:
-        for item in child.walk():
-            for reference in item.native_mcp_tools:
-                if reference.route in approved_routes:
-                    raise ConfigError(
-                        f"{item.path}: mcp.{reference.server}: tool {reference.name!r} "
-                        "requires approval in the top-level Agent and cannot be granted to a Subagent"
-                    )
-    return settings, definition
-
-
 @contextmanager
 def _open_graph(
-    definition: _Definition,
+    definition: Definition,
     prepared: Mapping[Path, tuple[str | None, SkillRegistry | None]],
     mcp_tools: Mapping[MCPToolReference, BaseTool],
     adapters: Mapping[str, ChatModelAdapter] | None,
@@ -248,6 +179,12 @@ def _open_graph(
     tracer: Tracer | None,
     telemetry_logger: Logger | None,
 ) -> Iterator[AgentGraph]:
+    """把解析完成的定义组装成编译图，并在上下文内交付 AgentGraph。
+
+    先把 call_limits 转成普通 dict 并剔除未配置的字段，经 _build_parts 构建
+    模型、系统提示词与中间件，再由 create_agent 编译图；最后通过
+    open_execution 按需附加调用预算与遥测。
+    """
     limits = definition.config.call_limits
     # 转成普通 dict 并剔除未配置的字段,供执行层构造调用预算。
     configured_limits = (
@@ -261,8 +198,6 @@ def _open_graph(
         mcp_tools,
         telemetry_logger=telemetry_logger,
     )
-    if definition.config.clarification:
-        middleware.append(ClarificationMiddleware())
     agent = create_agent(
         model,
         tools=bind_tools(definition.tools, mcp_tools, definition.path),
@@ -279,148 +214,10 @@ def _open_graph(
         yield graph
 
 
-def _approval_tool_names(
-    config: AgentConfig,
-    registered: Mapping[str, ToolRegistration],
-    path: Path,
-) -> list[str]:
-    """从注册表派生审批路由所需的工具可见名;别名必须已注册。"""
-    approval = config.tool_approval
-    if approval is None:
-        return []
-    if unknown := sorted(set(approval.tools) - registered.keys()):
-        raise ConfigError(
-            f"{path}: tool_approval.tools: inactive tool aliases {unknown!r}"
-        )
-    names = [registered[alias].name for alias in approval.tools]
-    if approval.mcp:
-        mcp_names = [
-            entry.name for entry in registered.values() if entry.source == "mcp"
-        ]
-        if not mcp_names:
-            raise ConfigError(
-                f"{path}: tool_approval.mcp requires at least one tool in mcp or mcp_tools"
-            )
-        names.extend(mcp_names)
-    return names
-
-
-def _read_agent(
-    path: Path,
-    settings: GlobalConfig,
-    global_dir: Path,
-    tools: Mapping[str, RegisteredTool],
-    ancestors: tuple[Path, ...] = (),
-) -> _Definition:
-    """递归读取 Agent 及其 Subagent 的配置,解析出构建所需的模型、工具与元数据。"""
-    if path in ancestors:
-        # 祖先链里再次出现当前文件,说明 Subagent 配置存在循环引用。
-        chain = " -> ".join(file.name for file in (*ancestors, path))
-        raise ConfigError(f"{path}: Subagent configuration cycle: {chain}")
-    config = load_agent_config(path)
-    model = _resolve_model(config.model, settings, path, "model")
-    summary_ref = config.summary.model if config.summary else None
-    summary_model = (
-        _resolve_model(summary_ref, settings, path, "summary.model")
-        if summary_ref is not None
-        else None
-    )
-    agent_tools = tools
-    # docker_run 依赖各 Agent 自己的沙箱参数,需读取配置后再按需创建。
-    if "docker_run" in config.tools and "docker_run" not in tools:
-        sandbox = config.docker_sandbox
-        agent_tools = {
-            **tools,
-            "docker_run": create_docker_run_tool(
-                image=sandbox.image,
-                timeout_seconds=sandbox.timeout_seconds,
-                max_output_bytes=sandbox.max_output_bytes,
-            ),
-        }
-    injected = set()
-    if config.subagents:
-        injected.add(SubagentsMiddleware.tool_name)
-    if config.clarification and not ancestors:
-        injected.update(tool.name for tool in ClarificationMiddleware.tools)
-    if config.task_notes:
-        injected.update(tool.name for tool in TaskNotesMiddleware.tools)
-    if config.skills.paths or (
-        settings.cloud.skills.enabled and config.skills.cloud_names
-    ):
-        injected.update(SkillsMiddleware.tool_names)
-    registered = resolve_tools(config, settings, agent_tools, path, injected)
-    approval_tool_names = _approval_tool_names(config, registered, path)
-    subagents = []
-    # 去重的同时保持配置中的声明顺序。
-    for name in dict.fromkeys(config.subagents):
-        if name not in settings.subagents:
-            raise ConfigError(f"{path}: subagents: unknown Subagent {name!r}")
-        role = settings.subagents[name]
-        child = _read_agent(
-            (global_dir / Path(role.config).expanduser()).resolve(),
-            settings,
-            global_dir,
-            tools,
-            (*ancestors, path),
-        )
-        subagents.append((name, role.description, child))
-    definition = _Definition(
-        path,
-        config,
-        model,
-        summary_model,
-        registered,
-        approval_tool_names,
-        subagents,
-        tuple(sorted(injected)),
-    )
-    if ancestors:
-        # 处于 Subagent 递归中时,按 Subagent 的更严格约束再校验一次。
-        _validate_execution_scope(definition, is_subagent=True)
-    return definition
-
-
-def _validate_execution_scope(
-    definition: _Definition, *, is_subagent: bool, checkpointer: Checkpointer = None
-) -> None:
-    """校验澄清与工具审批的启用条件:二者均依赖 checkpointer,且仅顶层 Agent 完整可用。"""
-    path, config = definition.path, definition.config
-    if is_subagent:
-        if definition.approval_tool_names:
-            raise ConfigError(f"{path}: tool_approval requires a top-level Agent")
-        inactive = []
-        if config.clarification:
-            inactive.append("clarification")
-        if config.call_limits is not None:
-            inactive.append("call_limits")
-        if inactive:
-            _LOGGER.warning(
-                "%s: settings apply only to a top-level Agent and are ignored here: %s",
-                path,
-                ", ".join(inactive),
-            )
-        return
-    # 澄清与审批都通过 GraphInterrupt 暂停等待人工输入,恢复执行离不开 checkpointer。
-    if not isinstance(checkpointer, BaseCheckpointSaver):
-        if config.clarification:
-            raise ConfigError(f"{path}: clarification requires a checkpointer")
-        if definition.approval_tool_names:
-            raise ConfigError(f"{path}: tool_approval requires a checkpointer")
-
-
-def _resolve_model(
-    reference: str | ModelConfig, settings: GlobalConfig, path: Path, field: str
-) -> ModelConfig:
-    """把模型引用(名称或内联配置)解析为具体的 ModelConfig。"""
-    if isinstance(reference, ModelConfig):
-        return reference
-    if reference not in settings.models:
-        raise ConfigError(f"{path}: {field}: unknown model {reference!r}")
-    return settings.models[reference]
 
 
 def _build_parts(
-    definition: _Definition,
+    definition: Definition,
     prepared: Mapping[Path, tuple[str | None, SkillRegistry | None]],
     adapters: Mapping[str, ChatModelAdapter] | None,
     enable_call_limits: bool,
@@ -490,7 +287,7 @@ def _build_parts(
     if definition.subagents:
         specs = []
         for name, description, child in definition.subagents:
-            # 递归构建各 Subagent 的模型、提示词与中间件。
+            # 子 Agent 复用同一份 prepared 缓存与 mcp_tools，不重复装配资源。
             child_model, child_prompt, child_middleware = _build_parts(
                 child,
                 prepared,
@@ -529,12 +326,16 @@ def _build_parts(
         )
     if config.token_estimation:
         middleware.append(TokenEstimationMiddleware())
+    if config.clarification and not is_subagent:
+        # 追加条件与 _read_agent 的预留集合同源;纳入统一装配自检点,
+        # 避免某个中间件逃过"实际注入 ⊆ 预留集合"的校验。
+        middleware.append(ClarificationMiddleware())
     _assert_reserved_tool_names(definition, middleware)
     return model, prompt, middleware
 
 
 def _assert_reserved_tool_names(
-    definition: _Definition, middleware: list[AgentMiddleware]
+    definition: Definition, middleware: list[AgentMiddleware]
 ) -> None:
     """装配自检:中间件实际注入的工具名必须都在预留集合内。
 

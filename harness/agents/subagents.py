@@ -99,6 +99,11 @@ class SubagentsMiddleware(AgentMiddleware):
         )
 
         def prepare_task(name: str, task: str) -> tuple[dict[str, Any], RunnableConfig]:
+            """校验委派参数，组装子 Agent 的输入消息与运行配置。
+
+            名字未知或任务为空白时抛出 ToolException；返回的 payload 把 task
+            包装成一条 user 消息，config 携带标记本次委派 run 的 metadata。
+            """
             if name not in agents:
                 raise ToolException(f"Unknown Subagent: {name!r}")
             if not task.strip():
@@ -109,6 +114,11 @@ class SubagentsMiddleware(AgentMiddleware):
             }
 
         def delegate(name: str, task: str) -> str:
+            """同步执行一次委派：调用子 Agent 并返回其最终文本。
+
+            CallLimitExceededError 原样上抛交由外层统一处理，其余异常包装成
+            ToolException 并附上底层错误类型名。
+            """
             payload, config = prepare_task(name, task)
             try:
                 result = agents[name].invoke(payload, config)
@@ -122,6 +132,7 @@ class SubagentsMiddleware(AgentMiddleware):
             return result["messages"][-1].text
 
         async def adelegate(name: str, task: str) -> str:
+            """delegate 的异步版本：await 子 Agent 的执行结果，异常语义相同。"""
             payload, config = prepare_task(name, task)
             try:
                 result = await agents[name].ainvoke(payload, config)

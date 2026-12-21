@@ -7,6 +7,13 @@ from typing import Any
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.callbacks.manager import BaseCallbackManager
 from langchain_core.runnables import Runnable, RunnableConfig
+
+# ---- langgraph 内部符号兼容垫片区 ----------------------------------------
+# 以下为 langgraph 的私有符号(钉在 langgraph>=1.2.24):上游改名时 import 期
+# 即失败,不会静默带病运行。astream_events 的实现额外假设 langchain-core 的
+# Runnable._astream_events_v1_v2 只经 self.astream 消费事件——该假设由
+# tests/test_call_limits.py 的预算拦截用例与本模块的根 Span 用例共同钉住,
+# 上游改变事件消费路径时测试先失败,预算与遥测不会静默被绕过。
 from langgraph._internal._config import ensure_config
 from langgraph._internal._constants import (
     CONFIG_KEY_CHECKPOINT_NS,
@@ -65,6 +72,7 @@ class _AgentGraph:
         tracer: Tracer | None,
         logger: Logger | None,
     ) -> None:
+        """保存底层编译图与本次调用的预算、遥测配置。"""
         self._compiled = compiled
         self._call_limits = limits
         self._tracer = tracer
@@ -72,18 +80,26 @@ class _AgentGraph:
 
     @property
     def config(self) -> RunnableConfig:
+        """返回底层编译图的默认 RunnableConfig。"""
         return self._compiled.config
 
     @property
     def stream_mode(self) -> Any:
+        """返回底层编译图的默认流模式。"""
         return self._compiled.stream_mode
 
     def get_name(self, *args: Any, **kwargs: Any) -> str:
+        """转发 get_name，返回底层编译图的名字。"""
         return self._compiled.get_name(*args, **kwargs)
 
     def stream(
         self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
     ) -> Iterator[Any]:
+        """经插桩的同步流式执行：预算与遥测随本次调用装配，逐块透传给调用方。
+
+        未启用任何插桩时直接转发原生 stream；否则追加 updates 流模式，对每个
+        流块先让遥测观测，再按调用方请求的模式与格式透传。
+        """
         with self._execution(input, config) as (run_config, execution):
             modes = self._requested_modes(kwargs, config)
             if execution is None:
@@ -102,6 +118,11 @@ class _AgentGraph:
     async def astream(
         self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
     ) -> AsyncIterator[Any]:
+        """stream 的异步版本：装配插桩后逐块消费并透传异步流。
+
+        未启用插桩时直接转发原生 astream；否则同样追加 updates 流模式并让
+        遥测观测每个流块，再按调用方请求的模式与格式透传。
+        """
         with self._execution(input, config) as (run_config, execution):
             modes = self._requested_modes(kwargs, config)
             namespace = self._run_namespace(run_config)
@@ -127,12 +148,16 @@ class _AgentGraph:
 
         预算与遥测依赖被重写的 stream/astream;包装后若直接转发原生 invoke,
         其内部的 self.stream 不会经过插桩,预算拦截与遥测观察会被整体绕过。
-        非默认流模式或 v2 格式退回原生实现(不经插桩)。
+        显式 None 视同缺省仍走插桩;非默认流模式或 v2 格式退回原生实现(不经插桩)。
         """
-        if (
-            kwargs.get("stream_mode", "values") != "values"
-            or kwargs.get("version", "v1") != "v1"
-        ):
+        stream_mode = kwargs.pop("stream_mode", None)
+        version = kwargs.pop("version", None)
+        if (stream_mode or "values") != "values" or (version or "v1") != "v1":
+            # 原生实现接收调用方显式给出的原始值;仅还原非 None 项。
+            if stream_mode is not None:
+                kwargs["stream_mode"] = stream_mode
+            if version is not None:
+                kwargs["version"] = version
             return self._compiled.invoke(input, config, **kwargs)
         latest: Any = None
         interrupts: list[Any] = []
@@ -140,6 +165,8 @@ class _AgentGraph:
             if len(chunk) == 2:
                 mode, payload = chunk
             else:
+                # 调用方传 subgraphs=True 时块为 (ns, mode, payload) 三元组;
+                # 本层只需 mode 与 payload,命名空间在此丢弃。
                 _, mode, payload = chunk
             if (
                 mode == "updates"
@@ -161,10 +188,13 @@ class _AgentGraph:
         self, input: Any, config: RunnableConfig | None = None, **kwargs: Any
     ) -> Any:
         """ainvoke 的镜像版本,语义与 invoke 相同。"""
-        if (
-            kwargs.get("stream_mode", "values") != "values"
-            or kwargs.get("version", "v1") != "v1"
-        ):
+        stream_mode = kwargs.pop("stream_mode", None)
+        version = kwargs.pop("version", None)
+        if (stream_mode or "values") != "values" or (version or "v1") != "v1":
+            if stream_mode is not None:
+                kwargs["stream_mode"] = stream_mode
+            if version is not None:
+                kwargs["version"] = version
             return await self._compiled.ainvoke(input, config, **kwargs)
         latest: Any = None
         interrupts: list[Any] = []
@@ -174,6 +204,8 @@ class _AgentGraph:
             if len(chunk) == 2:
                 mode, payload = chunk
             else:
+                # 调用方传 subgraphs=True 时块为 (ns, mode, payload) 三元组;
+                # 本层只需 mode 与 payload,命名空间在此丢弃。
                 _, mode, payload = chunk
             if (
                 mode == "updates"
@@ -209,6 +241,7 @@ class _AgentGraph:
         )
 
     def __getattr__(self, name: str) -> Any:
+        """把其余入口统一转发到编译图；下划线开头的属性按缺失处理。"""
         # 其余入口(aget_state、aupdate_state 等)统一转发;
         # 以下划线开头的未定义属性按缺失处理,避免内部查找走委托。
         if name.startswith("_"):
@@ -269,6 +302,7 @@ class _AgentGraph:
 
     @staticmethod
     def _run_namespace(config: RunnableConfig) -> tuple[str, ...]:
+        """解析本次执行所在的命名空间；非嵌套任务返回空元组。"""
         configurable = config.get("configurable", {})
         if CONFIG_KEY_TASK_ID not in configurable:
             return ()
@@ -287,7 +321,12 @@ class _AgentGraph:
 
     @staticmethod
     def _observe(execution, modes, options, chunk, run_namespace):
-        """处理单个流块:先让遥测观测 updates,再按原始请求格式透传。"""
+        """处理单个流块:先让遥测观测 updates,再按原始请求格式透传。
+
+        v2 字典块并非死分支:调用方可对 astream 显式传 version="v2"
+        (test_nested_stream_observes_its_own_namespace 钉住该形态),
+        astream_events 的具名参数路径则不会把 version 带进流选项。
+        """
         v2 = options.get("version") == "v2"
         subgraphs = options.get("subgraphs")
         if v2:
