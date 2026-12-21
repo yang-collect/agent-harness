@@ -8,6 +8,10 @@
 - [YAML 配置](docs/configuration.md)：全局与单 Agent YAML、原生 MCP 工具、内置工具与 Docker 沙箱、工具限额与审批、云端 Prompt 与 Skill。
 - [Python 接入](docs/python-api.md)：LLM API 适配、Skill 目录、子 Agent、澄清、任务笔记、摘要与记忆、Token 预估和用量。
 
+## langfuse 对话示例
+
+![Langfuse 对话示例](pics/langfuse.png)
+
 ## Agent Web 工作台
 
 工作台由一个 FastAPI 进程提供。浏览器从 `/` 加载页面、从 `/static/` 加载原生 JavaScript 和 CSS，再通过同源的 `/api/` 访问后端。部署时保留仓库中的 `server/static/`，启动 Python 服务即可同时提供前端和后端。
