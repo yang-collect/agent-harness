@@ -97,6 +97,7 @@ class _MissingCredential(ValueError):
 
 
 def _credential(name: str) -> str:
+    """读取环境变量作为凭据；未设置或为空白时抛出 _MissingCredential。"""
     value = getenv(name)
     if value is None or not value.strip():
         raise _MissingCredential(f"environment variable {name!r} is unset or empty")
@@ -104,6 +105,12 @@ def _credential(name: str) -> str:
 
 
 def _create_client(config: MCPServerConfig, global_dir: Path) -> Client:
+    """按服务端配置创建 fastmcp Client 及其传输层。
+
+    HTTP 配置按需从环境变量读取 Bearer Token；stdio 配置解析工作目录
+    并展开 env 映射中的凭据。客户端超时取发现与调用超时中的较大者，
+    初始化超时用发现超时。
+    """
     if isinstance(config, MCPHTTPConfig):
         headers = (
             {"Authorization": f"Bearer {_credential(config.token_env)}"}
@@ -134,6 +141,13 @@ async def _adapt_tool(
     config: MCPServerConfig,
     path: Path,
 ) -> BaseTool:
+    """把远端 MCP 工具适配成以别名著称暴露的 LangChain 工具。
+
+    先为输入与输出 schema 建立校验器，再把 coroutine 替换为 call_tool：
+    先校验参数，HTTP 调用独立建连、stdio 并行调用复用已打开的会话；
+    超时、传输失败、服务端报错与输出不符合 schema 都转成已分类的
+    MCPToolError，成功时返回 _tool_result 的结果。
+    """
     arguments_validator = _schema_validator(
         remote.input_schema, "input", reference, path
     )
@@ -145,6 +159,7 @@ async def _adapt_tool(
     adapted = await as_langchain_tool(remote, client)
 
     async def call_tool(**arguments: Any) -> tuple[str, dict | None]:
+        """执行一次远端 MCP 工具调用，返回 (文本, structured_content) 元组。"""
         try:
             arguments_validator.validate(arguments)
         except ValidationError:
@@ -200,6 +215,12 @@ async def _adapt_tool(
 def _schema_validator(
     schema: dict, field: str, reference: MCPToolReference, path: Path
 ):
+    """为工具 schema 构建可复用的 jsonschema 校验器。
+
+    schema 必须描述 JSON object 且自身合法，否则抛出标注非法 field
+    字段的 ConfigError；JSON Schema 引用只从空 Registry 解析，避免
+    执行时下载外部文档。
+    """
     validator_class = validator_for(schema)
     try:
         if schema.get("type") != "object":
@@ -214,6 +235,11 @@ def _schema_validator(
 
 
 def _failure_kind(error: Exception) -> str:
+    """把底层异常归类为四种错误 kind，供 MCPToolError 使用。
+
+    先识别超时与连接错误（含 MCP 协议码）；异常带根因时递归下钻，
+    异常组则逐成员归类并取首个非 execution_error 的结果。
+    """
     # 传输失败可能被客户端放进异常组，或作为会话异常的直接根因。
     if (
         isinstance(error, (TimeoutError, TimeoutException))
@@ -235,6 +261,12 @@ def _failure_kind(error: Exception) -> str:
 
 
 def _tool_result(result: CallToolResult) -> tuple[str, dict | None]:
+    """把 CallToolResult 转成 (文本, structured_content) 元组。
+
+    拼接全部文本块，非文本块以占位标记省略；structured_content 压缩
+    成 JSON 后，体积不超限时作为 artifact 返回，无文本块时充当正文；
+    拼接结果超过 64 KiB 时截断并标注，空结果返回占位文本。
+    """
     parts = [block.text for block in result.content if block.type == "text"]
     structured = result.structured_content
     artifact = None

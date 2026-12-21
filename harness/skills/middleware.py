@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from typing import Any
 
@@ -10,7 +9,6 @@ from langchain.agents.middleware import (
     AgentMiddleware,
     AgentState,
     ModelRequest,
-    ModelResponse,
 )
 from langchain.tools import ToolException, ToolRuntime, tool
 
@@ -40,6 +38,11 @@ class SkillsMiddleware(
         *,
         use_invocation_skills: bool = True,
     ) -> None:
+        """保存注册表与是否启用调用级 Skill，并构造两个内置工具。
+
+        registry 缺省时使用空注册表；两个工具会把 SkillError 转成
+        ToolException 返回给模型。
+        """
         self._registry = registry if registry is not None else SkillRegistry(())
         self._use_invocation_skills = use_invocation_skills
 
@@ -70,6 +73,7 @@ class SkillsMiddleware(
     async def _atransform(
         self, request: ModelRequest[SkillsContext]
     ) -> ModelRequest[SkillsContext]:
+        """异步变换请求；存在显式选择的 Skill 时把文件读取移入工作线程。"""
         if self._use_invocation_skills and getattr(
             request.runtime.context, "active_skills", ()
         ):
@@ -80,6 +84,12 @@ class SkillsMiddleware(
     def _transform(
         self, request: ModelRequest[SkillsContext]
     ) -> ModelRequest[SkillsContext]:
+        """把 Skill 目录与使用指引注入系统提示，并按需内联选中 Skill。
+
+        没有任何可用 Skill 时移除 Skill 相关工具；会话历史仍带旧注册表
+        指令时追加忽略提示。有可用 Skill 时拼接 JSON 目录、使用指引与
+        显式选择的 Skill 全文，一并写入系统提示。
+        """
         context = request.runtime.context
         if not self._use_invocation_skills:
             context = None
@@ -129,6 +139,7 @@ class SkillsMiddleware(
         )
 
     def _registry_for(self, context: SkillsContext | None) -> SkillRegistry:
+        """返回本次请求使用的注册表：上下文显式提供的优先于默认注册表。"""
         if not self._use_invocation_skills:
             return self._registry
         # 显式传入的注册表优先，空注册表也会覆盖默认注册表。

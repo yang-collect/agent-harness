@@ -29,6 +29,7 @@ class DelegationLineage:
     """
 
     def __init__(self) -> None:
+        """初始化锁，并建立空的工具运行 ID 集合与作用域映射。"""
         self._lock = Lock()
         self._tool_runs: set[UUID] = set()
         self._scopes: dict[UUID, str | None] = {}

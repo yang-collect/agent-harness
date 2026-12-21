@@ -4,23 +4,19 @@ import json
 from itertools import islice
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
-from langchain.agents.middleware import (
-    AgentMiddleware,
-    AgentState,
-    ModelRequest,
-    ModelResponse,
-)
+from langchain.agents.middleware import AgentMiddleware, AgentState, ModelRequest
 from langchain.agents.middleware.types import OmitFromInput
 from langchain.messages import HumanMessage, ToolMessage
 from langchain.tools import ToolException, ToolRuntime, tool
 from langchain_core.tools import InjectedToolCallId
 from langgraph.types import Command
-
-from .hooks import ModelCallHooksMixin
 from pydantic import Field, StringConstraints
 
 from harness._internal.prompts import append_system_prompt
 
+from .hooks import ModelCallHooksMixin
+
+# 笔记摘录注入上下文的总字符预算：限制常驻成本，避免挤占对话与工具结果的空间。
 _MAX_CONTEXT_CHARS = 2_000
 _GUIDANCE = (
     "For substantial tasks, use update_task_notes when you confirm a milestone, "
@@ -47,6 +43,11 @@ class TaskNote(TypedDict):
 def _merge_notes(
     current: dict[str, TaskNote], updates: dict[str, TaskNote | None]
 ) -> dict[str, TaskNote]:
+    """按键合并并行工具更新，返回合并后的新字典。
+
+    updates 中值为 None 的键被删除，其余键用新笔记覆盖；被更新的键
+    会移到字典末尾，作为最近写入的笔记。
+    """
     # 按键合并并行工具更新，同键更新后移到末尾，作为最近写入的笔记。
     merged = dict(current)
     for key, note in updates.items():
@@ -69,6 +70,8 @@ def update_task_notes(
     """Save or replace concise notes by key, or remove obsolete keys from this task."""
     notes = upsert or []
     removed = remove or []
+    # upsert 与 remove 合并进同一字典：重复键被后写覆盖会使字典变短，
+    # 借此检测单次调用内的 key 重复，避免同键操作被静默吞掉。
     updates = {**{note["key"]: note for note in notes}, **dict.fromkeys(removed)}
     if not updates or len(updates) != len(notes) + len(removed):
         raise ToolException("Provide at least one update and use each note key once.")
@@ -96,6 +99,8 @@ def read_task_notes(
     return list(islice(matching, start, start + limit))
 
 
+# 校验/工具错误不向上抛，而是转成错误 ToolMessage 返回给模型：
+# 让模型看到原因后自行修正，并交由 tool_errors 中间件统一归因。
 update_task_notes.handle_tool_error = True
 update_task_notes.handle_validation_error = True
 read_task_notes.handle_validation_error = True
@@ -109,6 +114,12 @@ class TaskNotesMiddleware(ModelCallHooksMixin, AgentMiddleware[_TaskNotesState, 
 
     @staticmethod
     def _transform(request: ModelRequest) -> ModelRequest:
+        """向请求注入任务笔记的使用指引与有长度上限的摘录。
+
+        系统提示始终追加 _GUIDANCE；状态中有笔记时，从最新的笔记向前、
+        在 _MAX_CONTEXT_CHARS 字符预算内逐条序列化，拼成一条
+        HumanMessage 插到消息最前面，放不下的旧笔记数量标注在首行。
+        """
         system_message = append_system_prompt(request.system_message, _GUIDANCE)
         notes = request.state.get("task_notes", {})
         if not notes:

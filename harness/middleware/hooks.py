@@ -24,6 +24,7 @@ class ModelCallHooksMixin:
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
     ) -> ModelResponse[Any]:
+        """同步模型调用的 hook：先做只读观察，再把变换后的请求交给 handler。"""
         self._observe(request)
         return handler(self._transform(request))
 
@@ -32,6 +33,7 @@ class ModelCallHooksMixin:
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
+        """异步模型调用的 hook：先做只读观察，再把异步变换后的请求交给 handler。"""
         self._observe(request)
         return await handler(await self._atransform(request))
 
@@ -43,4 +45,5 @@ class ModelCallHooksMixin:
         return request
 
     async def _atransform(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        """异步变换请求，默认复用同步实现 _transform。"""
         return self._transform(request)

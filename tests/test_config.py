@@ -93,6 +93,10 @@ class AsyncConfigTests(IsolatedAsyncioTestCase):
         class Nacos:
             @contextmanager
             def open_skill_registry(self, *args, **kwargs):
+                # open_skill_registry 是同步上下文管理器,在线程池中执行:
+                # 用 threading.Event 卡住「资源准备中」的线程,再经
+                # call_soon_threadsafe 从线程内通知事件循环,以便在准备未完成时
+                # 取消任务,验证取消后 finally 仍会关闭资源。
                 loop.call_soon_threadsafe(entered.set)
                 if not release.wait(timeout=2):
                     raise TimeoutError("Nacos preparation blocked the event loop")
@@ -785,7 +789,7 @@ class ConfigTests(TestCase):
             return "Which draft?"
 
         with (
-            self.assertLogs("harness.agents.configured", level="WARNING") as logs,
+            self.assertLogs("harness.agents.definition", level="WARNING") as logs,
             open_agent(
                 self.global_file,
                 self.agent_file,
@@ -916,6 +920,65 @@ class ConfigTests(TestCase):
         self.assertIn("Cloud instructions.", writer.requests[0][0].text)
         self.assertIn("Local skill", writer.requests[0][0].text)
         self.assertEqual(result["messages"][-2].text, "Use plain language.\n")
+
+    def test_shared_cloud_prompt_is_fetched_once_across_definitions(self):
+        self.write(
+            "env/global.yaml",
+            """
+            models:
+              main: {protocol: demo, model: writer}
+            cloud:
+              prompt:
+                enabled: true
+                base_url: https://prompt.example/nacos
+                username: reader
+                password_env: REGISTRY_PASSWORD
+            subagents:
+              child: {description: Review, config: child.yaml}
+            """,
+        )
+        self.write(
+            "roles/writer.yaml",
+            """
+            model: main
+            cloud_prompt: {key: release, label: stable}
+            subagents: [child]
+            """,
+        )
+        self.write(
+            "env/child.yaml",
+            """
+            model: main
+            cloud_prompt: {key: release, label: stable}
+            """,
+        )
+        writer = RecordingModel(responses=[AIMessage(content="Done")])
+        clients = []
+        prompts = []
+
+        class Nacos:
+            def load_prompt(self, key, version=None, label=None):
+                prompts.append((key, version, label))
+                return "Cloud instructions."
+
+        def factory(endpoint):
+            clients.append(endpoint.base_url)
+            return Nacos()
+
+        with patch(
+            "harness.agents.resources.nacos_client", side_effect=factory
+        ), open_agent(
+            self.global_file,
+            self.agent_file,
+            adapters={"demo": lambda *, model: writer},
+        ) as agent:
+                agent.invoke(
+                    {"messages": [{"role": "user", "content": "Draft."}]}
+                )
+        # 主 Agent 与 Subagent 共享同一 cloud_prompt:只建一个 client、只拉取一次。
+        self.assertEqual(clients, ["https://prompt.example/nacos"])
+        self.assertEqual(prompts, [("release", None, "stable")])
+        self.assertIn("Cloud instructions.", writer.requests[0][0].text)
 
     def test_disabled_cloud_uses_local_prompt(self):
         self.write(
