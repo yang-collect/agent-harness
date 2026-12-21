@@ -13,6 +13,11 @@ import pymupdf
 
 
 def scanned_report() -> bytes:
+    """生成一页含正文、插图和表格的「扫描件」PDF 字节。
+
+    先在矢量页上绘制标题、两段正文、柱状插图与 4 行物料表格，再按 2 倍
+    分辨率栅格化并嵌入新页模拟扫描效果，作为冒烟测试的上传文档。
+    """
     with pymupdf.open() as original, pymupdf.open() as scan:
         page = original.new_page(width=600, height=770)
         page.insert_text(
@@ -60,6 +65,11 @@ def scanned_report() -> bytes:
 
 
 def get_json(url: str, data: bytes | None = None, request_key: str = "") -> dict:
+    """请求给定 URL 并把响应解析为 JSON 返回。
+
+    data 非空时发起 POST，附带 PDF Content-Type 与幂等键请求头，否则
+    发起 GET；超时固定 30 秒。
+    """
     headers = (
         {"Idempotency-Key": request_key, "Content-Type": "application/pdf"}
         if data
@@ -70,6 +80,13 @@ def get_json(url: str, data: bytes | None = None, request_key: str = "") -> dict
 
 
 def verify(base: str, engine: str, document: bytes, timeout: float) -> None:
+    """上传文档并等待 OCR 发布完成，校验表格行、正文与原文定位全部可用。
+
+    以随机后缀创建文档，按参数指定的解析引擎上传并轮询状态直到
+    searchable；超时或任务失败直接 SystemExit。随后断言表格行同时包含
+    Copper、350 与 410，正文包含 warehouse processed，最后确认 Copper
+    的搜索命中带第一页 region 与 row 的证据跳转，全部通过才打印成功。
+    """
     suffix = uuid4().hex[:10]
     root = f"{base.rstrip('/')}/api/documents/local/ocr-smoke-{suffix}"
     params = urlencode(
@@ -133,6 +150,11 @@ def verify(base: str, engine: str, document: bytes, timeout: float) -> None:
 
 
 def main() -> None:
+    """解析命令行参数并执行冒烟验证。
+
+    默认生成扫描件后走 verify 完整校验；指定 --write-fixture 时只把
+    生成的 PDF 写入指定路径，不发任何请求。
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8000")
     parser.add_argument("--engine", choices=("paddleocr", "oxr"), default="paddleocr")
