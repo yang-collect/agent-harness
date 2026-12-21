@@ -7,10 +7,15 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from itertools import pairwise
 
-from .markdown_links import link_ranges
+from .markdown_links import (
+    INLINE_CODE_PATTERN,
+    code_spans,
+    fence_closes,
+    fence_marker,
+    link_ranges,
+)
 from .types import Chunk, PipelineError, SplitTrace
 
-_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 _HEADING = re.compile(r"^(#{1,6})[ \t]+\S")
 _STRUCTURE = {
     "number": re.compile(
@@ -26,7 +31,6 @@ _STRUCTURE = {
         r"^(?:(?:Page|Seite)\s+\d+\s+(?:of|von)\s+\d+|页码\s*\d+)\s*$", re.IGNORECASE
     ),
 }
-_INLINE = re.compile(r"(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)|\$\$[\s\S]*?\$\$")
 _ROW = re.compile(r"(?<!\\)\|")
 _TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
 _OVERLAP_BOUNDARIES = (
@@ -34,32 +38,6 @@ _OVERLAP_BOUNDARIES = (
     re.compile(r"\n"),
     re.compile(r"[。！？.!?]+[ \t]*"),
 )
-
-
-def _fence_end(marker: re.Match, opening: str) -> bool:
-    return (
-        marker[1][0] == opening[0]
-        and len(marker[1]) >= len(opening)
-        and not marker[2].strip()
-    )
-
-
-def code_spans(markdown: str) -> Iterator[tuple[int, int]]:
-    opening = ""
-    start = 0
-    for line in re.finditer(r"[^\n]+(?:\n|$)", markdown):
-        marker = _FENCE.match(line[0].rstrip("\n"))
-        if marker and not opening:
-            opening, start = marker[1], line.start()
-        elif marker and _fence_end(marker, opening):
-            yield start, line.end()
-            opening = ""
-        elif not opening:
-            for match in _INLINE.finditer(line[0]):
-                if match[1]:
-                    yield line.start() + match.start(), line.start() + match.end()
-    if opening:
-        yield start, len(markdown)
 
 
 class Structure:
@@ -70,7 +48,7 @@ class Structure:
         self.headings: list[tuple[int, int, str]] = []
         self.markers: list[tuple[int, str]] = []
         self.tables: list[tuple[int, int, int]] = []
-        protected = [(m.start(), m.end()) for m in _INLINE.finditer(markdown)]
+        protected = [(m.start(), m.end()) for m in INLINE_CODE_PATTERN.finditer(markdown)]
         protected.extend(link_ranges(markdown))
         lines = markdown.split("\n")
         self.line_count = len(lines) - int(len(lines) > 1 and lines[-1] == "")
@@ -79,10 +57,10 @@ class Structure:
         table = None
         for i, line in enumerate(lines):
             end = min(offset + len(line) + 1, len(markdown))
-            marker = _FENCE.match(line)
+            marker = fence_marker(line)
             if fence is not None:
                 start, opening = fence
-                if marker and _fence_end(marker, opening):
+                if marker and fence_closes(marker, opening):
                     protected.append((start, end))
                     fence = None
             elif marker:
@@ -379,6 +357,9 @@ def _rejection(length: int, size: int, chunks: list[Chunk]) -> str | None:
 def split(
     markdown: str, config: dict, size: int, overlap: int
 ) -> tuple[list[Chunk], SplitTrace]:
+    # 空 separator 会让 _ordinary 的 while 循环原地踏步死循环,入口显式拒绝。
+    if any(not separator for separator in config["separators"]):
+        raise ValueError("Chunking separators must be non-empty strings")
     return _split(Structure(markdown), config, size, overlap)
 
 

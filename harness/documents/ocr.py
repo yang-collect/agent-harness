@@ -6,6 +6,7 @@ import math
 from collections.abc import Callable
 from contextlib import ExitStack
 from io import BytesIO
+from typing import NoReturn
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -21,6 +22,20 @@ _IMAGES = frozenset({"png", "jpg", "webp", "bmp"})
 _FIGURES = {"image", "picture", "figure", "chart"}
 _HEADINGS = {"doc_title": "#", "title": "#", "paragraph_title": "##"}
 _MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+# 服务响应结构校验的统一异常集合与归一出口:各捕获点此前元组各自漂移,收敛于此。
+_INVALID_SHAPE = (
+    AttributeError,
+    IndexError,
+    KeyError,
+    OverflowError,
+    TypeError,
+    ValueError,
+)
+
+
+def _invalid_result(error: Exception, message: str) -> NoReturn:
+    """把 OCR 响应的结构异常统一归一为 ocr_invalid_result(保留原始异常链)。"""
+    raise PipelineError("ocr_invalid_result", message) from error
 
 
 def _post(url: str, body: bytes, content_type: str, timeout: float) -> dict:
@@ -109,16 +124,8 @@ def paddleocr_image_ocr(
                 if text:
                     output.append(OcrLine(text, tuple(box), confidence))
             return tuple(output)
-        except (
-            AttributeError,
-            KeyError,
-            OverflowError,
-            TypeError,
-            ValueError,
-        ) as error:
-            raise PipelineError(
-                "ocr_invalid_result", "Invalid PaddleOCR text line data"
-            ) from error
+        except _INVALID_SHAPE as error:
+            raise _invalid_result(error, "Invalid PaddleOCR text line data")
 
     return recognize
 
@@ -243,10 +250,8 @@ def paddleocr_parser(url: str, *, timeout: float = 900) -> Parser:
                 for block in page["blocks"]:
                     block["bbox"] = _region(block["bbox"])
             return _read_pages(snapshot, pages)
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
-            raise PipelineError(
-                "ocr_invalid_result", "Invalid PaddleOCR page or block data"
-            ) from error
+        except _INVALID_SHAPE as error:
+            raise _invalid_result(error, "Invalid PaddleOCR page or block data")
 
     return Parser("paddleocr", "1", _IMAGES | {"pdf", "tiff"}, read, default=False)
 
@@ -271,17 +276,8 @@ def paddleocr_hybrid_parser(url: str, *, timeout: float = 90) -> Parser:
                     )
                 )
             return blocks
-        except (
-            AttributeError,
-            IndexError,
-            KeyError,
-            OverflowError,
-            TypeError,
-            ValueError,
-        ) as error:
-            raise PipelineError(
-                "ocr_invalid_result", "Invalid PaddleOCR single-page result"
-            ) from error
+        except _INVALID_SHAPE as error:
+            raise _invalid_result(error, "Invalid PaddleOCR single-page result")
 
     def read(snapshot: Snapshot) -> Parsed:
         return parse_pdf(snapshot, recognize_page=recognize_page)
@@ -289,7 +285,8 @@ def paddleocr_hybrid_parser(url: str, *, timeout: float = 90) -> Parser:
     return Parser("pdf-hybrid", "1", frozenset({"pdf"}), read, default=False)
 
 
-def oxr_parser(url: str, *, api_key: str = "dummy", timeout: float = 900) -> Parser:
+def oxr_parser(url: str, *, api_key: str, timeout: float = 900) -> Parser:
+    """api_key 必填:缺失的配置应在装配期显式失败,而非伪装成运行期 ocr_failed。"""
     def read(snapshot: Snapshot) -> Parsed:
         boundary = uuid4().hex
         delimiter = f"--{boundary}\r\n".encode()
@@ -338,9 +335,7 @@ def oxr_parser(url: str, *, api_key: str = "dummy", timeout: float = 900) -> Par
                 for page in result["data"]["result"]["outputs"]["json"]["pages"]
             ]
             return _read_pages(snapshot, pages)
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
-            raise PipelineError(
-                "ocr_invalid_result", "Invalid OXR page or block data"
-            ) from error
+        except _INVALID_SHAPE as error:
+            raise _invalid_result(error, "Invalid OXR page or block data")
 
     return Parser("oxr", "1", _IMAGES | {"pdf"}, read, default=False)

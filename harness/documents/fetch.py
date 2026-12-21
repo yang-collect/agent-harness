@@ -4,10 +4,41 @@ import http.client
 import ipaddress
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as ResolveTimeoutError
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from .types import PipelineError
+
+# 连接钉定 IP 依赖 http.client 的私有连接工厂属性(实例属性,由 __init__ 写入);
+# 若上游版本移除该属性,补丁会静默失效并回退为按主机名连接,失去 DNS 重绑定
+# 防护。导入期探测一次并显式失败。
+if not hasattr(http.client.HTTPConnection("localhost"), "_create_connection"):
+    raise RuntimeError(
+        "http.client no longer sets _create_connection; "
+        "RemoteFetcher's IP pinning patch needs to be updated"
+    )
+
+
+# getaddrinfo 没有超时参数,放到独立线程里限时等待,避免 DNS 卡死拖住整个 worker。
+_RESOLVE_TIMEOUT_SECONDS = 10.0
+
+
+def _resolve_addresses(host: str, port: int) -> list[str]:
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    try:
+        infos = future.result(timeout=_RESOLVE_TIMEOUT_SECONDS)
+    except ResolveTimeoutError as error:
+        raise PipelineError(
+            "remote_unavailable", f"Resolving {host} timed out", retryable=True
+        ) from error
+    finally:
+        # 超时后不等待废弃线程,由解析器自行结束;调用方按不可用重试。
+        pool.shutdown(wait=False)
+    # 保留解析器顺序(RFC 6724),去重后交由调用方按序尝试。
+    return list(dict.fromkeys(info[4][0] for info in infos))
 
 
 @dataclass(frozen=True)
@@ -44,10 +75,7 @@ class RemoteFetcher:
                 "remote_not_allowed", "The source host or port is not allowed"
             )
         try:
-            addresses = {
-                info[4][0]
-                for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            }
+            addresses = _resolve_addresses(host, port)
             parsed_addresses = [ipaddress.ip_address(address) for address in addresses]
             if not parsed_addresses or any(
                 not ip.is_global or ip.is_multicast for ip in parsed_addresses
@@ -56,18 +84,31 @@ class RemoteFetcher:
                     "remote_not_allowed",
                     "Source addresses must be public unicast addresses",
                 )
-            address = min(addresses)
             connection_class = (
                 http.client.HTTPSConnection
                 if parts.scheme == "https"
                 else http.client.HTTPConnection
             )
-            connection = connection_class(host, port, timeout=self.timeout)
-            # 连接到已校验的 IP，TLS 仍使用原域名验证证书。
-            connection._create_connection = lambda dest, timeout, source: (
-                socket.create_connection((address, dest[1]), timeout, source)
-            )
             deadline = time.monotonic() + self.timeout
+            connection = None
+            last_error: OSError | None = None
+            # 按解析器顺序逐个尝试已校验的地址,任一连上即用之;TLS 仍以原域名验证证书。
+            for address in addresses:
+                candidate = connection_class(host, port, timeout=self.timeout)
+                candidate._create_connection = lambda dest, timeout, source, address=address: (
+                    socket.create_connection((address, dest[1]), timeout, source)
+                )
+                try:
+                    candidate.connect()
+                except OSError as error:
+                    last_error = error
+                    candidate.close()
+                    continue
+                connection = candidate
+                break
+            if connection is None:
+                assert last_error is not None
+                raise last_error
             try:
                 path = urlunsplit(
                     (

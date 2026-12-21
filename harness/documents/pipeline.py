@@ -562,18 +562,27 @@ class DocumentPipeline:
                     generations.c.id == document["active_generation"]
                 )
             )
+            # 计数走 SQL 聚合;错误明细仍需取行,但只拉 error 非空的那部分。
+            kind = func.split_part(tasks.c.key, "/", 1).label("kind")
             counts: dict[str, dict[str, int]] = {}
-            errors = []
-            for task in conn.execute(
-                select(tasks.c.key, tasks.c.state, tasks.c.error)
+            for kind_name, state, total in conn.execute(
+                select(kind, tasks.c.state, func.count())
                 .where(tasks.c.attempt_id == attempt_id)
-                .order_by(tasks.c.key)
-            ).mappings():
-                kind = task["key"].split("/", 1)[0]
-                group = counts.setdefault(kind, {})
-                group[task["state"]] = group.get(task["state"], 0) + 1
-                if task["error"] and kind != "main":
-                    errors.append({"task": task["key"], **json.loads(task["error"])})
+                .group_by(kind, tasks.c.state)
+            ).all():
+                counts.setdefault(kind_name, {})[state] = total
+            errors = [
+                {"task": task["key"], **json.loads(task["error"])}
+                for task in conn.execute(
+                    select(tasks.c.key, tasks.c.error)
+                    .where(
+                        tasks.c.attempt_id == attempt_id,
+                        tasks.c.error.is_not(None),
+                    )
+                    .order_by(tasks.c.key)
+                ).mappings()
+                if task["key"].split("/", 1)[0] != "main"
+            ]
             return {
                 "title": document["title"],
                 "attempt_id": attempt_id,

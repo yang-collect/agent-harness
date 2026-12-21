@@ -19,6 +19,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeout
 from harness.documents import (
     Adapters,
     DocumentPipeline,
+    PipelineError,
     chat_adapters,
     oxr_parser,
     paddleocr_hybrid_parser,
@@ -38,6 +39,9 @@ _CHECK_INTERVAL = 0.05
 _RESTART_LIMIT = 3
 _RESTART_DELAY_SECONDS = 5.0
 _RESTART_RESET_SECONDS = 60.0
+# 轮询节奏与数据库故障时的退避上限。
+_POLL_INTERVAL_SECONDS = 0.25
+_POLL_MAX_BACKOFF_SECONDS = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +55,8 @@ class DocumentWorkerConfig:
     paddleocr_url: str | None = field(default=None, repr=False)
     paddleocr_text_url: str | None = field(default=None, repr=False)
     oxr_url: str | None = field(default=None, repr=False)
-    oxr_api_key: str = field(default="dummy", repr=False)
+    # 配置了 OXR 地址时必须显式提供密钥;装配期缺失即失败,不回退哑值。
+    oxr_api_key: str | None = field(default=None, repr=False)
 
     def build_pipeline(self) -> DocumentPipeline:
         ocr = tesseract_ocr(self.ocr_language) if self.ocr_language else None
@@ -71,6 +76,11 @@ class DocumentWorkerConfig:
                 )
             )
         if self.oxr_url:
+            if not (self.oxr_api_key and self.oxr_api_key.strip()):
+                raise PipelineError(
+                    "invalid_config",
+                    "oxr_url is set but the OXR API key is missing or blank",
+                )
             parsers.append(oxr_parser(self.oxr_url, api_key=self.oxr_api_key))
         return DocumentPipeline(
             self.dsn,
@@ -83,16 +93,21 @@ class DocumentWorkerConfig:
 def _poll_documents(
     pipeline: DocumentPipeline, stopping: Callable[[float], bool]
 ) -> None:
-    while not stopping(0):
+    delay = _POLL_INTERVAL_SECONDS
+    while not stopping(delay):
         try:
-            if pipeline.run_once():
-                continue
+            has_task = pipeline.run_once()
         except (OperationalError, PoolTimeout) as error:
             _LOGGER.warning(
                 "Document worker could not access its task store (%s)",
                 type(error).__name__,
             )
-        stopping(0.25)
+            # 数据库不可用时指数退避,封顶 10s,避免每 0.25s 一条警告淹没真实错误。
+            delay = min(delay * 2, _POLL_MAX_BACKOFF_SECONDS)
+            continue
+        delay = _POLL_INTERVAL_SECONDS
+        if has_task:
+            continue
 
 
 def _terminate_worker(signum, _frame) -> None:
