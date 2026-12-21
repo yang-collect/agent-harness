@@ -25,18 +25,25 @@ class DemoModel(BaseChatModel):
 
     @property
     def _llm_type(self) -> str:
+        """返回演示模型的类型标识字符串。"""
         return "harness-demo"
 
     def bind_tools(self, tools, **kwargs):
+        """兼容图的 bind_tools 调用，不解析工具定义，仅透传绑定参数。"""
         # 兼容图的 bind_tools 调用：演示模型不真正解析工具定义，仅透传绑定参数。
         return self.bind(tools=tools, **kwargs)
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        """一次性生成完整回复，供非流式调用路径使用。"""
         return ChatResult(generations=[ChatGeneration(message=self._reply(messages))])
 
     def _stream(
         self, messages, stop=None, run_manager=None, **kwargs
     ) -> Iterator[ChatGenerationChunk]:
+        """按块流式输出回复内容。
+
+        工具调用一次性整块下发且不带文本；纯文本回复按 8 字符切片产出，模拟逐段输出。
+        """
         reply = self._reply(messages)
         if reply.tool_calls:
             # 工具调用一次性整块下发（不含文本）；纯文本按 8 字符切片，模拟逐段流式输出。
@@ -62,6 +69,12 @@ class DemoModel(BaseChatModel):
 
     @staticmethod
     def _reply(messages: Sequence[BaseMessage]) -> AIMessage:
+        """依据最后一条消息的固定模式生成演示回复。
+
+        工具结果按工具名套用固定总结话术，失败结果返回统一提示；用户消息按计算、
+        查时间、数字符、学习计划四类模式解析出工具调用，「上一条」回溯上一条用户
+        消息作答，无法识别或带附件时返回兜底说明文本。
+        """
         last = messages[-1]
         # 工具结果返回后，用固定话术把结果总结给用户。
         if isinstance(last, ToolMessage):

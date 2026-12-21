@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="和 Harness 对话，上传文档并围绕内容提问。">
   <title>Harness · 对话</title>
-  <link rel="stylesheet" href="/static/style.css?v=3">
-  <script src="/static/app.js?v=4" type="module"></script>
+  <link rel="stylesheet" href="/static/style.css?v=4">
+  <script src="/static/app.js?v=5" type="module"></script>
 </head>
 <body class="chat-page">
   <!--
@@ -31,9 +31,6 @@
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m-7 7 7-7 7 7"/></symbol>
     <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m21.44 11.05-8.93 8.93a6 6 0 0 1-8.49-8.49l8.93-8.93a4 4 0 0 1 5.66 5.66l-8.94 8.93a2 2 0 0 1-2.83-2.83l8.49-8.48"/></symbol>
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6M8 13h8m-8 4h6"/></symbol>
-    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
-    <symbol id="i-calc" viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M8 6h8M16 14v4M16 10h.01M12 10h.01M8 10h.01M12 14h.01M8 14h.01M12 18h.01M8 18h.01"/></symbol>
-    <symbol id="i-plan" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
     <symbol id="i-menu" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></symbol>
   </svg>
 
@@ -84,11 +81,6 @@
         </div>
         <p id="attachment-notice" class="attachment-notice" role="status" hidden></p>
       </form>
-      <div class="prompts" id="prompts" role="group" aria-label="示例提问">
-        <button class="prompt" type="button" data-message="上海现在几点？"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>查询时间</button>
-        <button class="prompt" type="button" data-message="计算 (24 + 8) / 4"><svg class="icon" aria-hidden="true"><use href="#i-calc"/></svg>试试计算</button>
-        <button class="prompt" type="button" data-message="帮我制定一份学习计划"><svg class="icon" aria-hidden="true"><use href="#i-plan"/></svg>制定学习计划</button>
-      </div>
     </div>
   </main>
 

@@ -5,7 +5,9 @@ import {
 import { documentPreviewUrl } from './document-api.js?v=2';
 import MarkdownIt from './vendor/markdown-it-15.1.0.min.js';
 
+// 渲染结果经 innerHTML 写入，html:false 禁止内联 HTML，是防止模型输出注入脚本的安全边界，勿开启。
 const markdown = new MarkdownIt({ html: false, breaks: true });
+// 按 id 查找元素的快捷方式。
 const byId = (id) => document.getElementById(id);
 const conversation = byId('conversation');
 const composer = byId('composer');
@@ -18,7 +20,6 @@ const closeSidebar = byId('close-sidebar');
 const inspector = byId('inspector');
 const toggleInspector = byId('toggle-inspector');
 const scrim = document.querySelector('.scrim');
-const prompts = [...document.querySelectorAll('[data-message]')];
 let sessions = [];
 let current = null;
 let busy = false;
@@ -28,6 +29,7 @@ let mobileSidebarOpen = false;
 let inspectorOpen = false;
 const messageDrafts = new Map();
 
+/** 创建 DOM 元素，可同时指定类名与文本内容。 */
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -35,6 +37,7 @@ function element(tag, className, text) {
   return node;
 }
 
+/** 构造引用 SVG symbol 的图标节点（<use href="#i-名称">）。 */
 function icon(name) {
   const namespace = 'http://www.w3.org/2000/svg';
   const node = document.createElementNS(namespace, 'svg');
@@ -46,6 +49,7 @@ function icon(name) {
   return node;
 }
 
+/** 统一的 API 请求封装：POST JSON 到 /api 前缀路径，返回原始响应。 */
 async function request(path, body) {
   // 统一的 fetch 封装：非 2xx 响应优先取后端返回的 detail 作为错误信息。
   const response = await fetch(`/api${path}`, body === undefined ? {} : {
@@ -60,31 +64,36 @@ async function request(path, body) {
   return response;
 }
 
+/** 在 request 的基础上把响应体解析为 JSON 返回。 */
 async function api(path, body) {
   return (await request(path, body)).json();
 }
 
+/** 更新顶部提示条文本；传空串时隐藏提示条。 */
 function notice(text = '') {
   byId('notice').textContent = text;
   byId('notice').hidden = !text;
 }
 
+/** 按在线状态切换连接指示灯的样式与文案。 */
 function setConnection(online) {
   byId('connection').dataset.state = online ? 'online' : 'offline';
   byId('connection-label').textContent = online ? '服务已连接' : '服务未连接';
 }
 
+/** 把会话滚动区滚到底部，供新消息后保持跟随阅读。 */
 function scrollToEnd() {
   scrollArea.scrollTop = scrollArea.scrollHeight;
 }
 
+/** 按会话是否为空切换欢迎页与对话区的显示。 */
 function renderWorkspace(empty) {
   byId('workspace').classList.toggle('is-empty', empty);
   byId('welcome').hidden = !empty;
-  byId('prompts').hidden = !empty;
   scrollArea.hidden = empty;
 }
 
+/** 重建侧栏会话列表按钮，并同步标题栏的当前会话标题。 */
 function renderSessions() {
   byId('session-title').textContent = current?.title || '新对话';
   byId('sessions').replaceChildren(...sessions.map((session) => {
@@ -98,6 +107,7 @@ function renderSessions() {
   }));
 }
 
+/** 同步刷新输入框、各按钮与状态提示的可用性。 */
 function renderControls() {
   // 依据「本地正在执行」「会话执行中」「有待办」「可重试」四种状态，
   // 同步刷新输入框、按钮与状态提示的可用性。
@@ -114,7 +124,6 @@ function renderControls() {
   byId('retry').hidden = !retry;
   byId('retry').disabled = Boolean(running);
   byId('run-status').textContent = running ? '执行中' : waiting ? '等待输入' : retry ? '等待重试' : '就绪';
-  for (const prompt of prompts) prompt.disabled = message.disabled || Boolean(message.value.trim());
   for (const button of byId('sessions').querySelectorAll('button')) button.disabled = busy;
   const pendingForm = conversation.querySelector('.pending-form');
   if (pendingForm) {
@@ -122,6 +131,10 @@ function renderControls() {
   }
 }
 
+/** 向会话追加一条消息气泡，返回内容节点供流式更新。
+ *
+ * 助手消息经 Markdown 渲染（禁用内联 HTML），其余角色为纯文本；附件渲染为指向文档预览的链接列表。
+ */
 function appendMessage(role, text, attachments = []) {
   const article = element('article', 'message');
   article.dataset.role = role;
@@ -155,6 +168,7 @@ function appendMessage(role, text, attachments = []) {
   return content;
 }
 
+/** 构造审批按钮：点击即以批准或拒绝的决定恢复对应的中断。 */
 function approvalButton(text, className, decision, id) {
   const button = element('button', className, text);
   button.type = 'button';
@@ -162,6 +176,11 @@ function approvalButton(text, className, decision, id) {
   return button;
 }
 
+/** 渲染待办事项表单。
+ *
+ * 澄清类渲染为文本输入框，工具审批渲染为按钮（单项）或单选组（多项）；
+ * 单条审批点击按钮直接恢复执行，多项待办通过表单一次性提交全部回答。
+ */
 function renderPending(items) {
   if (items.some((item) => item.type === 'unsupported')) {
     // 未知的中断类型无法构造回答，直接提示不可处理。
@@ -232,6 +251,7 @@ function renderPending(items) {
   conversation.append(form);
 }
 
+/** 重建右侧工具调用列表（新的在前），未审批的调用以「待审批」占位展示。 */
 function renderTools(state) {
   const tools = state.messages.filter((item) => item.role === 'tool');
   // 尚未审批的工具调用没有对应消息，用假想的 pending 条目占位展示。
@@ -249,6 +269,10 @@ function renderTools(state) {
   }).reverse() : [element('p', 'tools-empty', '当前没有工具调用')]));
 }
 
+/** 用服务端快照整体重建会话视图，并同步会话列表与 localStorage 记录。
+ *
+ * 会话仍在执行时安排 800ms 轮询，直到拿到 busy=false 的最终快照。
+ */
 function applyState(state) {
   clearTimeout(refreshTimer);
   current = state;
@@ -283,6 +307,7 @@ function applyState(state) {
   }
 }
 
+/** 切换到指定会话；id 为空则先创建新会话，切换时保存并恢复输入框草稿与附件草稿。 */
 async function changeSession(id) {
   if (busy) return;
   closeOverlay();
@@ -308,6 +333,7 @@ async function changeSession(id) {
   }
 }
 
+/** 解析 SSE 响应流：按空行分帧，逐帧解析 event 与 data 后回调 onEvent。 */
 async function readEvents(response, onEvent) {
   // 解析 SSE 流：按空行分帧，event 行去掉「event: 」前缀、
   // data 行去掉「data: 」前缀后按 JSON 解析，逐帧回调 onEvent。
@@ -333,6 +359,11 @@ async function readEvents(response, onEvent) {
   }
 }
 
+/** 发送一轮对话并消费 SSE 事件流。
+ *
+ * 无会话时先创建；delta 事件按 rAF 合帧增量渲染助手气泡，state 事件用快照重建视图；
+ * 流意外中断且未收到最终快照时回拉会话状态恢复展示。
+ */
 async function run(body, attachments = []) {
   if (busy || current?.busy) return;
   busy = true;
@@ -366,13 +397,17 @@ async function run(body, attachments = []) {
         }
         const draft = drafts.get(data.id);
         draft.text += data.text;
+        // scheduled+rAF 把连续 SSE 帧合并为每帧最多渲染一次，避免高频 innerHTML 重排。
         if (draft.scheduled) return;
+        // 距底部 64px 内视为用户正跟随阅读；必须在追加气泡改变 scrollHeight 前采样。
         const following = scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 64;
         draft.content ??= appendMessage('assistant', '');
         draft.scheduled = true;
         // SSE 可能在 Markdown 标记中间分片，每帧用累计的原文更新一次。
         requestAnimationFrame(() => {
           draft.scheduled = false;
+          // state 事件会重建会话 DOM；此回调排队期间气泡可能已被替换，
+          // 节点脱离文档就不再渲染，避免旧节点覆盖新快照。
           if (!draft.content.isConnected) return;
           draft.content.innerHTML = markdown.render(draft.text);
           if (following) scrollToEnd();
@@ -405,6 +440,7 @@ async function run(body, attachments = []) {
   }
 }
 
+/** 按屏幕宽度与开关状态同步侧栏、检查器与遮罩的可见性及焦点管理。 */
 function renderPanels() {
   const sidebarOpen = mobile.matches ? mobileSidebarOpen : desktopSidebarOpen;
   const overlayOpen = inspectorOpen || (mobile.matches && sidebarOpen);
@@ -419,6 +455,7 @@ function renderPanels() {
   scrim.hidden = !overlayOpen;
 }
 
+/** 关闭检查器与移动端侧栏等浮层，并把焦点还给触发按钮。 */
 function closeOverlay() {
   const trigger = inspectorOpen ? toggleInspector : mobileSidebarOpen ? openSidebar : null;
   inspectorOpen = false;
@@ -456,6 +493,7 @@ renderPanels();
 
 byId('new-session').addEventListener('click', () => changeSession());
 byId('retry').addEventListener('click', () => run({ retry: true }));
+/** 组装消息文本与附件草稿并触发 run；输入被禁用、附件未就绪或内容为空时忽略。 */
 function sendMessage(text) {
   const draft = attachmentDraft();
   if (message.disabled || draft.blocked || (!text && !draft.attachments.length)) return;
@@ -466,11 +504,6 @@ function sendMessage(text) {
   void run(body, draft.attachments);
 }
 
-for (const prompt of prompts) prompt.addEventListener('click', () => {
-  message.value = prompt.dataset.message;
-  renderControls();
-  message.focus();
-});
 byId('composer-attachments').addEventListener('attachmentschange', renderControls);
 message.addEventListener('input', renderControls);
 message.addEventListener('keydown', (event) => {

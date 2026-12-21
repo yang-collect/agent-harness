@@ -11,10 +11,12 @@ let capabilitiesRequest;
 const drafts = new Map([[null, createDraft()]]);
 let draft = drafts.get(null);
 
+/** 创建一份空的附件草稿：附件行映射、检查中标记与错误信息。 */
 function createDraft() {
   return { rows: new Map(), checking: false, error: '' };
 }
 
+/** 依据草稿状态刷新附件列表显隐与提示条，并派发 attachmentschange 事件通知输入区联动。 */
 function updateDraft(owner) {
   if (owner !== draft) return;
   list.hidden = !draft.rows.size;
@@ -24,6 +26,7 @@ function updateDraft(owner) {
   list.dispatchEvent(new Event('attachmentschange'));
 }
 
+/** 切换到指定会话的附件草稿；adoptNewDraft 为真时把当前未归属会话的草稿登记给该会话。 */
 export function switchAttachmentDraft(sessionId, adoptNewDraft = false) {
   if (adoptNewDraft) {
     drafts.set(sessionId, draft);
@@ -35,11 +38,13 @@ export function switchAttachmentDraft(sessionId, adoptNewDraft = false) {
   updateDraft(draft);
 }
 
+/** 汇总当前草稿为可发送的附件列表；检查未完成或仍有失败占位时标记 blocked。 */
 export function attachmentDraft() {
   const attachments = [...draft.rows.values()];
   return { attachments: attachments.filter(Boolean), blocked: draft.checking || attachments.includes(null) };
 }
 
+/** 消息发送成功后清空当前草稿：移除全部附件行并复位错误信息。 */
 export function clearSentAttachments() {
   for (const row of draft.rows.keys()) row.remove();
   draft.rows.clear();
@@ -47,11 +52,15 @@ export function clearSentAttachments() {
   updateDraft(draft);
 }
 
+/** 按执行状态禁用或恢复附件选择与各行的移除按钮。 */
 export function setAttachmentControlsDisabled(disabled) {
   input.disabled = disabled || draft.checking;
   for (const dismiss of list.querySelectorAll('.attachment-dismiss')) dismiss.disabled = disabled;
 }
 
+/** 构造单个附件行并上传：先按能力配置校验格式与大小上限，上传后轮询解析状态，
+ * 完成前草稿中以 null 占位（阻塞发送）；移除按钮会同时中断上传与轮询。
+ */
 function addAttachment(file, owner, capabilities) {
   const row = document.createElement('li');
   row.className = 'composer-attachment';
@@ -96,11 +105,13 @@ function addAttachment(file, owner, capabilities) {
   if (owner === draft) list.append(row);
   owner.rows.set(row, null);
 
+  /** 更新该附件行的状态文案与错误样式。 */
   function setStatus(text, error = false) {
     if (status.textContent !== text) status.textContent = text;
     status.dataset.error = String(error);
   }
 
+  /** 轮询文档解析状态并刷新行内展示，完成后把附件写入草稿；仍在活跃状态则 1.2 s 后续轮。 */
   async function poll(documentId) {
     try {
       const result = await documentApi(defaultDocumentScope + '/' + encodeURIComponent(documentId), { signal });
@@ -139,6 +150,7 @@ function addAttachment(file, owner, capabilities) {
   });
 }
 
+/** 惰性请求文档服务能力并复用同一请求（并发去重）；服务未启用或超时则抛错，失败后允许重试。 */
 function getCapabilities() {
   capabilitiesRequest ??= documentApi('/api/documents', { signal: AbortSignal.timeout(8000) })
     .then((capabilities) => {
@@ -152,6 +164,7 @@ function getCapabilities() {
   return capabilitiesRequest;
 }
 
+/** 批量添加文件：先取能力配置，按每条消息的剩余配额截断，超额或请求失败写入草稿错误提示。 */
 async function addFiles(files) {
   if (!files.length || input.disabled) return;
   const owner = draft;

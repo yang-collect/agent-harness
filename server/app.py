@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 from collections.abc import AsyncGenerator, Callable
 from contextlib import (
@@ -54,6 +55,8 @@ from .sessions import (
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _WORKSPACE_CACHE_HEADERS = {"Cache-Control": "no-cache"}
+# SSE 阈值:50ms 刷新窗口与 4KB 批量阈值是首字延迟与帧开销的折中;
+# 心跳 15s 低于常见反向代理(如 nginx 默认 60s)的空闲读超时,留足余量。
 DEFAULT_SSE_FLUSH_INTERVAL_MS = 50
 _SSE_FLUSH_BYTES = 4 * 1024
 _SSE_HEARTBEAT_SECONDS = 15
@@ -64,6 +67,10 @@ _SESSION_ERROR_STATUS = {
     InvalidResume: 422,
     SessionUnavailable: 503,
 }
+_LOGGER = logging.getLogger(__name__)
+# 停机收尾等待在途文档 I/O 的上限。uvicorn 的 graceful-shutdown 不约束 lifespan,
+# 线程池中卡死的数据库调用若无此上限会让停机无限悬挂,只能强退进程。
+_DRAIN_TIMEOUT_SECONDS = 10
 
 
 class WorkspaceStaticFiles(StaticFiles):
@@ -74,17 +81,26 @@ class WorkspaceStaticFiles(StaticFiles):
         scope: Scope,
         status_code: int = 200,
     ) -> Response:
+        """在默认静态文件响应上追加 no-cache 缓存头，保证前端更新后即时生效。"""
         response = super().file_response(full_path, stat_result, scope, status_code)
         response.headers.update(_WORKSPACE_CACHE_HEADERS)
         return response
 
 
 def _frame(event: SessionEvent) -> str:
+    """把一条会话事件编码为 SSE 文本帧。"""
     name, data = event
     return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 async def _sse(events: RunSubscription, interval: float) -> AsyncGenerator[str]:
+    """把订阅事件流转成 SSE 帧序列，并穿插心跳与增量攒批。
+
+    等待下一条事件以 15 秒为限，超时先发 keep-alive 注释帧，防止反向代理把空闲连接
+    掐断；收到 None 表示执行结束。非增量事件立即写出；增量事件中首条立即写出以保证
+    首字反馈，后续增量按 interval 窗口与 4KB 字节阈值攒批，同一消息的多条增量合并为
+    一帧，攒批中遇到控制事件立即刷出，窗口截止时间不超过心跳截止时间。
+    """
     loop = asyncio.get_running_loop()
     first_delta = True
     while True:
@@ -101,11 +117,15 @@ async def _sse(events: RunSubscription, interval: float) -> AsyncGenerator[str]:
         if event[0] != "delta" or interval == 0:
             yield _frame(event)
             continue
+        # 首条增量立即写出,不被批量窗口延迟,保证「开始回答」的反馈即时;
+        # 后续增量才进入攒批。
         if first_delta:
             first_delta = False
             yield _frame(event)
             continue
 
+        # 批量等待窗口不超过当前心跳截止时间:interval 配得很大时,两次写出之间
+        # 的静默也不会超过心跳间隔,代理不会把连接当空闲掐断。
         deadline = min(loop.time() + interval, heartbeat_deadline)
         deltas = [event[1]]
         text_bytes = len(event[1]["text"].encode("utf-8"))
@@ -142,6 +162,7 @@ async def _sse(events: RunSubscription, interval: float) -> AsyncGenerator[str]:
 
 class EventStream(StreamingResponse):
     def __init__(self, subscription: RunSubscription, interval: float) -> None:
+        """包装事件订阅与 SSE 生成器，构造 text/event-stream 流式响应。"""
         self._subscription = subscription
         self._body = _sse(subscription, interval)
         super().__init__(
@@ -151,7 +172,12 @@ class EventStream(StreamingResponse):
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """并发写出 SSE 响应并监听客户端断开，结束后关闭订阅并回收任务。
+
+        两个任务先完成者胜出；无论哪条路径退出，都要关闭订阅并取消剩余任务，避免泄漏。
+        """
         async def stream() -> None:
+            """写出响应体，客户端断开引发的 OSError 直接忽略。"""
             async with aclosing(self._body):
                 try:
                     await self.stream_response(send)
@@ -196,6 +222,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        """启动时装配遥测、Agent 图与文档 worker，停机时按序回收资源。
+
+        启动阶段加载全局配置，按需开启 OTLP 导出，构建带内存检查点的 Agent 图；传入
+        文档 pipeline 与 worker 时一并启动文档 worker，最后创建会话管理器。停机阶段
+        先置位 worker 停止标记，并行等待后台会话退出与 worker 上下文关闭，再限时排空
+        在途文档 I/O，最后移除 app.state.sessions。
+        """
         global_settings = await asyncio.to_thread(load_global_config, selected_config)
         async with AsyncExitStack() as stack:
             # 只有调用方未注入 tracer/logger（如测试场景）时才开启 OTLP 导出。
@@ -245,7 +278,14 @@ def create_app(
                         await shutdown
                     finally:
                         try:
-                            await document_requests.drain()
+                            await asyncio.wait_for(
+                                document_requests.drain(), _DRAIN_TIMEOUT_SECONDS
+                            )
+                        except TimeoutError:
+                            _LOGGER.error(
+                                "Document request drain timed out with %d pending I/O",
+                                len(document_requests),
+                            )
                         finally:
                             del app.state.sessions
 
@@ -255,6 +295,11 @@ def create_app(
 
     @app.exception_handler(SessionError)
     async def session_error(_request: Request, error: SessionError) -> JSONResponse:
+        """把会话类异常转换为对应状态码的 JSON 响应。
+
+        按异常类型的 MRO 就近查表取状态码，未登记的子类兜底为 503，响应体携带原始
+        错误信息。
+        """
         # 按 MRO 就近匹配子类异常;未登记的 SessionError 子类兜底为 503,
         # 避免新增异常类型时精确查找 KeyError 变成 500。
         status = next(
@@ -271,44 +316,58 @@ def create_app(
     async def client_disconnect(
         _request: Request, _error: ClientDisconnect
     ) -> Response:
+        """客户端断开时按约定返回 499，避免被计为 500 错误。"""
         # 客户端已断开，响应无法送达；按约定码收尾，避免 500 噪音。
         return Response(status_code=499)
 
     def sessions() -> WorkspaceSessions:
+        """返回当前应用持有的会话管理器。"""
         return app.state.sessions
 
     @app.get("/")
     async def index():
+        """处理 GET /，返回工作台首页 HTML。"""
         return FileResponse(STATIC_DIR / "index.html", headers=_WORKSPACE_CACHE_HEADERS)
 
     @app.get("/documents", include_in_schema=False)
     async def documents_page():
+        """处理 GET /documents，返回文档工作台页面，不列入 OpenAPI 文档。"""
         return FileResponse(
             STATIC_DIR / "documents.html", headers=_WORKSPACE_CACHE_HEADERS
         )
 
     @app.get("/api/documents")
     async def documents_info():
+        """处理 GET /api/documents，返回文档能力开关与支持的格式清单。"""
         return document_capabilities(documents)
 
     @app.get("/api/info")
     async def info():
+        """处理 GET /api/info，返回运行模式：demo 为演示模式，model 为已配置真实模型。"""
         return {"mode": "demo" if demo else "model"}
 
     @app.get("/api/sessions")
     async def list_sessions():
+        """处理 GET /api/sessions，按创建时间倒序返回会话列表。"""
         return sessions().list()
 
     @app.post("/api/sessions", status_code=201)
     async def create_session():
+        """处理 POST /api/sessions，创建新会话并返回其摘要，状态码为 201。"""
         return sessions().create()
 
     @app.get("/api/sessions/{session_id}")
     async def get_session(session_id: UUID):
+        """处理 GET /api/sessions/{session_id}，返回会话的公开状态。"""
         return await sessions().state(session_id)
 
     @app.post("/api/sessions/{session_id}/run")
     async def run(session_id: UUID, body: RunInput):
+        """处理 POST /api/sessions/{session_id}/run，启动一轮执行并以 SSE 推送事件流。
+
+        先启动执行并获得订阅；文档相关的异常统一转换为 HTTP 错误，响应体由
+        EventStream 按 sse_flush_interval 逐帧写出。
+        """
         try:
             subscription = await sessions().start_run(session_id, body)
         except (PipelineError, OperationalError, PoolTimeout) as error:

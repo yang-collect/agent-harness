@@ -20,7 +20,7 @@ import uvicorn
 from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from harness.agents.configured import _BUILTIN_TOOLS
+from harness.agents.definition import _BUILTIN_TOOLS
 from harness.documents import AttachmentText
 from server.app import create_app
 from server.chat_messages import ChatAttachment, chat_attachment_message
@@ -47,6 +47,9 @@ class CliWorkerFixture:
     mode: str
 
     def build_pipeline(self):
+        # main.py 在父进程调用 build_pipeline() 得到服务 API 用的 documents 管道,
+        # worker 子进程则在 _run_worker 里再次调用,得到只跑 run_once 的管道;
+        # 同一 fixture 要满足两种契约,故按进程名分叉返回不同的桩。
         if multiprocessing.current_process().name == "MainProcess":
             return SimpleNamespace(
                 list_documents=lambda *_: [{"id": "published"}],
@@ -256,6 +259,8 @@ class ServerTests(IsolatedAsyncioTestCase):
             None,
             [*attachments, attachments[0]],
         )
+        # 期望值由配额均分推得:总预算 48_000 字符,3 个附件先各得 48_000//3=16_000;
+        # 第一个附件实际只读到 3 个字符,剩余 47_997 对半取整为 23_998 与 23_999。
         self.assertEqual([call[-1] for call in received], [16_000, 23_998, 23_999])
         self.assertEqual(message.text.count("😀") + len("短正文"), 48_000)
         self.assertEqual(message.text.count("[附件正文已截取]"), 2)
@@ -286,10 +291,10 @@ class ServerTests(IsolatedAsyncioTestCase):
         async def poll():
             yield worker_stopped
 
-        async def delay_write(fn, *args):
+        async def delay_write(fn, *args, **kwargs):
             queued.set()
             await release.wait()
-            return fn(*args)
+            return fn(*args, **kwargs)
 
         pipeline = SimpleNamespace(
             max_source_bytes=1024, submit=lambda *args: writes.append(args)
@@ -471,6 +476,9 @@ class ServerTests(IsolatedAsyncioTestCase):
         async def send(event):
             if event.get("body"):
                 if len(writes) == 1:
+                    # 默认 flush 间隔 50ms(DEFAULT_SSE_FLUSH_INTERVAL_MS):
+                    # 第二次写出距首条须 ≥ 0.04s,证明批量 flush 确实等到了间隔,
+                    # 而非逐条立即写出。
                     self.assertGreaterEqual(loop.time() - start, 0.04)
                 writes.append(parse_events(event["body"].decode()))
                 if len(writes) == 2:
@@ -505,6 +513,8 @@ class ServerTests(IsolatedAsyncioTestCase):
             metadata = {"langgraph_node": "model"}
             yield AIMessage(id="message", content="开头"), metadata
             await first_sent.wait()
+            # 「界」的 UTF-8 编码占 3 字节:683*3 + 682*3 + 1 = 4096,恰好凑满
+            # _SSE_FLUSH_BYTES(4KiB),验证按字节而非字符数触发合并 flush。
             for content in ("界" * 683, "界" * 682, "x"):
                 yield AIMessage(id="message", content=content), metadata
             await batch_sent.wait()
@@ -706,6 +716,8 @@ class ServerTests(IsolatedAsyncioTestCase):
             server = uvicorn.Server(
                 uvicorn.Config(track_connection, log_level="warning", ws="none")
             )
+            # 屏蔽 uvicorn 的信号捕获:测试进程不允许被安装 SIGINT/SIGTERM 处理器,
+            # 停机改由直接置 should_exit 驱动。
             with patch.object(server, "capture_signals", nullcontext):
                 task = asyncio.create_task(server.serve(sockets=[listener]))
                 try:
@@ -973,6 +985,8 @@ class ServerTests(IsolatedAsyncioTestCase):
                     app, log_level="critical", ws="none", timeout_graceful_shutdown=0
                 )
             )
+            # 屏蔽 uvicorn 的信号捕获:测试进程不允许被安装 SIGINT/SIGTERM 处理器,
+            # 停机改由直接置 should_exit 驱动。
             with patch.object(server, "capture_signals", nullcontext):
                 task = asyncio.create_task(server.serve(sockets=[listener]))
                 try:

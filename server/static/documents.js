@@ -32,17 +32,20 @@ let detailRequest;
 let pollTimer;
 let uploading = false;
 
+/** 创建 DOM 元素，可附带文本内容。 */
 function element(tag, text) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
   return node;
 }
 
+/** 更新页面顶部提示条文本；传空串时隐藏。 */
 function showNotice(text = '') {
   notice.textContent = text;
   notice.hidden = !text;
 }
 
+/** 按当前选择的格式重建解析器下拉选项，首项为「默认解析器」。 */
 function renderParsers() {
   parserInput.replaceChildren(new Option('默认解析器', ''));
   for (const [index, parser] of (capabilities.formats[formatInput.value] || []).entries()) {
@@ -50,12 +53,17 @@ function renderParsers() {
   }
 }
 
+/** 同步文档列表按钮的选中高亮（aria-current）。 */
 function markSelection() {
   for (const button of list.querySelectorAll('button')) {
     button.setAttribute('aria-current', String(button.dataset.id === selected?.id));
   }
 }
 
+/** 分页拉取文档列表并重建列表按钮。
+ *
+ * 用递增的请求序号丢弃过期响应；重建后恢复焦点与选中态，并同步上一页/下一页按钮的可用性。
+ */
 async function loadList(targetPage = page) {
   const request = ++listRequest;
   try {
@@ -87,6 +95,7 @@ async function loadList(targetPage = page) {
   }
 }
 
+/** 渲染解析状态行（状态 · 阶段 · 错误），并按活跃状态切换取消/重新处理按钮与警告列表的显隐。 */
 function renderStatus(status) {
   const active = isActive(status.status);
   const label = labels[status.status] || status.status;
@@ -102,6 +111,7 @@ function renderStatus(status) {
   ));
 }
 
+/** 渲染指定代次的预览：原件链接、Markdown 正文、图片 OCR 文本与提取的资源列表。 */
 function renderPreview(path, generation) {
   originalLink.href = path + '/originals/' + generation.source_revision;
   originalLink.hidden = false;
@@ -126,6 +136,11 @@ function renderPreview(path, generation) {
   preview.hidden = false;
 }
 
+/** 拉取所选文档的最新状态与预览。
+ *
+ * 状态有变化时顺带刷新列表；预览按「代次/阶段」缓存避免重复请求；
+ * 仍在解析中时 1.2 s 后自动续轮，重复调用会取消上一轮未完成的请求。
+ */
 async function refreshDetail(detail = selected) {
   if (!detail || detail !== selected) return;
   clearTimeout(pollTimer);
@@ -162,6 +177,7 @@ async function refreshDetail(detail = selected) {
   }
 }
 
+/** 选中一个文档：切换或首次选中时重置详情区并触发 refreshDetail。 */
 function selectDocument(id, title, generation) {
   byId('document-title').textContent = title;
   if (selected?.id !== id || selected.generation !== generation) {
@@ -175,6 +191,7 @@ function selectDocument(id, title, generation) {
   void refreshDetail();
 }
 
+/** 执行取消/重新处理等操作按钮：执行期间禁用按钮，成功后刷新详情，失败显示提示。 */
 async function runAction(button, action) {
   const detail = selected;
   if (!detail?.status || cancelButton.disabled || reprocessButton.disabled) return;
@@ -251,6 +268,7 @@ reprocessButton.addEventListener('click', () => runAction(reprocessButton, (deta
   },
 )));
 
+/** 校验租户/知识库名称：非空、不含斜杠、且不是「.」或「..」。 */
 function validScopePart(name) {
   return name && !name.includes('/') && name !== '.' && name !== '..';
 }
