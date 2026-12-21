@@ -607,3 +607,125 @@ class SessionTelemetryTests(IsolatedAsyncioTestCase):
         self.assertTrue(chunks)
         self.assertTrue(all("messages" in chunk for chunk in chunks), chunks)
         self.assertEqual(chunks[-1]["messages"][-1].content, "Done")
+
+
+class RedactionUnitTests(IsolatedAsyncioTestCase):
+    """脱敏是凭据防泄露的最后防线,直接钉住 _payload/_redact_json 的行为。"""
+
+    def test_sensitive_keys_are_dropped_across_case_and_separator_variants(self):
+        from harness.community.telemetry import payload, sensitive_key
+
+        for key in (
+            "api_key",
+            "apiKey",
+            "API-KEY",
+            "x-api-key",
+            "password",
+            "PASSWORD",
+            "user-password",
+            "secret",
+            "secrets",
+            "secret_key",
+            "secretKey",
+            "secret_token",
+            "passwd",
+            "session_token",
+            "aws_credentials",
+            "authorization",
+            "Proxy-Authorization",
+            "cookie",
+            "Set-Cookie",
+        ):
+            self.assertTrue(sensitive_key(key), key)
+        # 形近但无敏感含义的键必须保留。
+        for key in ("keyboard", "keys", "authorize", "cookiejar_enabled", "tokenizer"):
+            self.assertFalse(sensitive_key(key), key)
+
+        payload = payload(
+            {"API_KEY": "k1", "nested": {"user-password": "k2", "keep": 1}}
+        )
+        self.assertEqual(payload, {"nested": {"keep": 1}})
+
+    def test_nested_structures_and_lists_are_redacted_recursively(self):
+        from harness.community.telemetry import payload
+
+        payload = payload(
+            {
+                "safe": [
+                    {"token": "x", "inner": [{"secret": "y"}, (1, "note", "z")]}
+                ],
+                "deep": {"deeper": {"deep_password": "v"}},
+            }
+        )
+        # 契约:只按键名脱敏,列表/元组中的字符串值不扫描。
+        self.assertEqual(
+            payload,
+            {"safe": [{"inner": [{}, [1, "note", "z"]]}], "deep": {"deeper": {}}},
+        )
+
+    def test_non_string_keys_are_dropped(self):
+        from harness.community.telemetry import payload
+
+        self.assertEqual(payload({1: "a", "b": 2}), {"b": 2})
+
+    def test_stringified_json_is_redacted_and_reserialized(self):
+        from harness.community.telemetry import redact_json
+
+        redacted = redact_json('{"query": "hi", "api_key": "sk-123"}')
+        self.assertIsInstance(redacted, str)
+        self.assertNotIn("sk-123", redacted)
+        self.assertEqual(json.loads(redacted), {"query": "hi"})
+
+        # 列表形态与嵌套同样处理。
+        list_redacted = redact_json('[{"secret": "s"}, {"plain": 1}]')
+        self.assertEqual(json.loads(list_redacted), [{}, {"plain": 1}])
+
+        # 非 JSON、非法 JSON 与无敏感内容的 JSON 原样返回。
+        self.assertEqual(redact_json("plain text"), "plain text")
+        self.assertEqual(redact_json('{"api_key": broken'), '{"api_key": broken')
+        self.assertEqual(redact_json('{"plain": 1}'), '{"plain": 1}')
+
+    def test_unserializable_objects_are_replaced_by_type_names(self):
+        from harness.community.telemetry import payload
+
+        class Opaque:
+            pass
+
+        self.assertEqual(payload(Opaque()), {"omitted_type": "Opaque"})
+        self.assertEqual(payload({"k": Opaque()}), {"k": {"omitted_type": "Opaque"}})
+
+    def test_messages_redact_tool_results_and_invalid_tool_call_args(self):
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+        from harness.community.telemetry import payload
+
+        tool_message = ToolMessage(
+            content='{"db_password": "p", "rows": [1]}', tool_call_id="call-1"
+        )
+        payload = payload(
+            [
+                HumanMessage("hello"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "t", "args": {"q": 1}, "id": "call-1"}],
+                    invalid_tool_calls=[
+                        {
+                            "name": "t",
+                            "args": '{"api_key": "leak"}',
+                            "id": "call-2",
+                            "error": None,
+                        }
+                    ],
+                ),
+                tool_message,
+            ]
+        )
+        self.assertEqual(payload[0]["role"], "human")
+        # 工具结果内容被重新序列化且不含敏感值。
+        self.assertEqual(json.loads(payload[2]["content"]), {"rows": [1]})
+        # 无效工具调用的参数同样脱敏。
+        self.assertEqual(
+            json.loads(payload[1]["invalid_tool_calls"][0]["args"]), {}
+        )
+        # 正常工具调用的参数结构保留。
+        self.assertEqual(payload[1]["tool_calls"][0]["args"], {"q": 1})
