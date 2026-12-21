@@ -7,6 +7,7 @@ from typing import Literal
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
+from .hooks import ModelCallHooksMixin
 from .token_estimation import estimate_message_tokens, estimate_request_input
 from .tool_output import text_content, truncate
 
@@ -20,7 +21,7 @@ class ToolHistoryPolicy:
     max_excerpt_bytes: int | None = None
 
 
-class ToolHistoryMiddleware(AgentMiddleware):
+class ToolHistoryMiddleware(ModelCallHooksMixin, AgentMiddleware):
     """只替换请求里的历史成功结果，保留原有调用与结果消息的配对。"""
 
     def __init__(
@@ -34,19 +35,7 @@ class ToolHistoryMiddleware(AgentMiddleware):
         self.keep_recent_batches = keep_recent_batches
         self.policies = dict(policies)
 
-    def wrap_model_call(
-        self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
-    ) -> ModelResponse:
-        return handler(self._prune(request))
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        return await handler(self._prune(request))
-
-    def _prune(self, request: ModelRequest) -> ModelRequest:
+    def _transform(self, request: ModelRequest) -> ModelRequest:
         messages = request.messages
         batches = list(_completed_batches(messages))
         eligible_count = len(batches) - self.keep_recent_batches

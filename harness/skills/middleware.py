@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict
 from typing import Any
 
 from langchain.agents.middleware import (
@@ -15,19 +15,19 @@ from langchain.agents.middleware import (
 from langchain.tools import ToolException, ToolRuntime, tool
 
 from harness._internal.prompts import append_system_prompt
+from harness.middleware.context import MiddlewareContext
+from harness.middleware.hooks import ModelCallHooksMixin
 
 from .registry import SkillError, SkillRegistry
 
 
-@dataclass(frozen=True, slots=True)
-class SkillsContext:
-    """本次调用选中的 Skill 以及可选的注册表。"""
-
-    active_skills: tuple[str, ...] = ()
-    skill_registry: SkillRegistry | None = field(default=None, kw_only=True, repr=False)
+class SkillsContext(MiddlewareContext):
+    """本次调用选中的 Skill 以及可选的注册表;字段定义见共享基类。"""
 
 
-class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
+class SkillsMiddleware(
+    ModelCallHooksMixin, AgentMiddleware[AgentState[Any], SkillsContext, Any]
+):
     """让模型按描述选择 Skill，并通过工具获取其内容。"""
 
     _load_skill_name = "load_skill"
@@ -67,28 +67,17 @@ class SkillsMiddleware(AgentMiddleware[AgentState[Any], SkillsContext, Any]):
         read_skill_resource.handle_tool_error = True
         self.tools = (load_skill, read_skill_resource)
 
-    def wrap_model_call(
-        self,
-        request: ModelRequest[SkillsContext],
-        handler: Callable[[ModelRequest[SkillsContext]], ModelResponse[Any]],
-    ) -> ModelResponse[Any]:
-        return handler(self._with_skills(request))
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest[SkillsContext],
-        handler: Callable[[ModelRequest[SkillsContext]], Awaitable[ModelResponse[Any]]],
-    ) -> ModelResponse[Any]:
+    async def _atransform(
+        self, request: ModelRequest[SkillsContext]
+    ) -> ModelRequest[SkillsContext]:
         if self._use_invocation_skills and getattr(
             request.runtime.context, "active_skills", ()
         ):
             # 显式选择 Skill 会读取文件，交给工作线程以免阻塞事件循环。
-            request = await asyncio.to_thread(self._with_skills, request)
-        else:
-            request = self._with_skills(request)
-        return await handler(request)
+            return await asyncio.to_thread(self._transform, request)
+        return self._transform(request)
 
-    def _with_skills(
+    def _transform(
         self, request: ModelRequest[SkillsContext]
     ) -> ModelRequest[SkillsContext]:
         context = request.runtime.context

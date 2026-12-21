@@ -41,6 +41,8 @@ def resolve_tools(
         raise ConfigError(f"{path}: mcp_tools: inactive tool aliases {unknown!r}")
     mcp_aliases = set(config.mcp_tools)
     names = set(injected_names)
+    # 记录每个工具名首次被哪个别名占用,冲突报错直接指出两处来源。
+    name_owners: dict[str, str] = {}
     registrations = {}
     for alias in config.tools:
         if alias not in tools:
@@ -59,7 +61,17 @@ def resolve_tools(
         ):
             raise ConfigError(f"{path}: tools: invalid registered tool {alias!r}")
         if name in names:
-            raise ConfigError(f"{path}: tools: duplicate tool name {name!r}")
+            owner = name_owners.get(name)
+            origin = (
+                f"alias {owner!r}"
+                if owner is not None
+                else "a middleware-reserved tool name"
+            )
+            raise ConfigError(
+                f"{path}: tools: tool name {name!r} is already used by {origin}; "
+                f"current alias is {alias!r}"
+            )
+        name_owners[name] = alias
         names.add(name)
         source = TOOL_SOURCE_MCP if alias in mcp_aliases else TOOL_SOURCE_TOOL
         registrations[alias] = ToolRegistration(alias, name, source, binding)
@@ -67,7 +79,7 @@ def resolve_tools(
         alias = reference.alias
         if alias in registrations or alias in names:
             raise ConfigError(
-                f"{path}: mcp.{reference.server}: duplicate tool name {alias!r}"
+                f"{path}: mcp.{reference.server}: duplicate tool alias {alias!r}"
             )
         names.add(alias)
         registrations[alias] = ToolRegistration(alias, alias, TOOL_SOURCE_MCP, reference)
