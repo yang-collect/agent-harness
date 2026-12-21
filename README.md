@@ -1,6 +1,6 @@
 # Agent Harness
 
-在工作台启用文档提交、后台处理和证据检索，见 [文档处理流水线](docs/document-processing-pipeline.md)。
+在工作台启用文档提交、后台处理和证据检索，见 [文档处理流水线](docs/document-processing-pipeline.md)。工作台与中间件的运行时行为和设计决策见 [运行时设计](docs/runtime-design.md)。
 
 ## Agent Web 工作台
 
@@ -24,7 +24,7 @@ sh start.sh
 uv run --locked python main.py --global-config config/demo.yaml
 ```
 
-用 `--agent-config` 指定其他 Agent YAML，用 `--port` 修改监听端口。服务固定监听 `127.0.0.1`。Nacos 用于可选的云端 Prompt 和 Skill，Langfuse 和 OpenTelemetry Collector 用于可选的观测。两套 Compose 可按需启动。 [Nacos 部署](deploy/README.md) · [观测部署](deploy/observability/README.md)
+用 `--agent-config` 指定其他 Agent YAML，用 `--port` 修改监听端口。服务固定监听 `127.0.0.1`。Langfuse 和 OpenTelemetry Collector 用于可选的观测，两套 Compose 可按需启动。Nacos 云端 Prompt 和 Skill 为预留接口，尚未接入调通。 [Nacos 部署](deploy/README.md) · [观测部署](deploy/observability/README.md)
 
 ### 在服务器上部署
 
@@ -89,17 +89,9 @@ API 通过 `POST /api/sessions` 创建会话，通过 `GET /api/sessions/{id}` �
 
 发送消息时可同时提交 `attachments`，每项包含 `document_id` 和已发布的 `generation`。只提交附件也可以发起对话，服务端会请求概述文档。会话状态中的对应用户消息包含附件名称和版本引用。 [文档处理流水线](docs/document-processing-pipeline.md)
 
-SSE 立即写出首个 `delta`。后续每批从第一条待写增量起最多等待 50 毫秒，待写文本的 UTF-8 大小累计达到 4 KiB 时提前写出。同一消息 ID 的相邻增量合并为一帧，其他增量按原顺序写出。收到 `error` 或最终 `state` 时，先写出待发送文本，再立即发送该事件。连接空闲时每 15 秒发送一条 SSE 注释作为心跳，代理读超时应长于心跳间隔。
+SSE 连接空闲时每 15 秒发送一条注释心跳，代理读超时应长于心跳间隔。断开后，本次执行会在服务进程内继续：`GET /api/sessions/{id}` 的 `busy: true` 表示仍在执行，此时向同一会话再次提交会收到 409，工作台会自动读取会话状态，恢复已提交的消息和待办事项。输出窗口与帧合并策略用 `--sse-flush-interval-ms` 调整，设计见 [运行时设计](docs/runtime-design.md#sse-输出与断连)。
 
-用 `--sse-flush-interval-ms 100` 调整窗口，设为 `0` 时逐帧写出。嵌入应用时可以传 `create_app(sse_flush_interval_ms=100)`。
-
-SSE 断开后，本次执行会在服务进程内继续。慢连接耗尽事件缓冲时，服务也会结束订阅。通过 `GET /api/sessions/{id}` 查询，`busy: true` 表示仍在执行，此时向同一会话再次提交会收到 409。工作台会自动读取会话状态，恢复已提交的消息和待办事项。
-
-CLI（`python main.py` 或 `start.sh`）启用文档库时，最多等待 worker 就绪 10 秒。停机按以下时限执行。
-
-- Uvicorn 先给 HTTP 响应 5 秒完成发送，再取消仍活跃的请求。
-- 应用开始关停后，后台 Agent 执行有 30 秒收尾。到期后应用取消剩余运行并等待资源清理。这也适用于直接嵌入 `create_app()` 的宿主。
-- 同时，CLI 停止文档接单和任务认领，给 worker 5 秒正常退出。超时后发出终止信号，再等 2 秒后强制终止。在 Unix 上信号覆盖 worker 进程组。遗留任务由 PostgreSQL 租约到期接管。父进程在已开始的文档操作和会话释放资源后关闭数据库连接池。宿主嵌入 `create_app()` 时可以传入 `document_worker` 管理器启用文档接单，并自行控制 worker 的退出时限。
+CLI（`python main.py` 或 `start.sh`）启用文档库时，最多等待 worker 就绪 10 秒。停机时 HTTP 响应、后台 Agent 执行和文档 worker 按分级时限收尾，遗留任务由 PostgreSQL 租约到期接管。各时限和嵌入宿主的退出控制见 [运行时设计](docs/runtime-design.md#停机时限)。
 
 ### 日志与排查
 
@@ -144,7 +136,7 @@ docker compose --project-directory deploy/observability logs --since=30m otel-co
 - 在当前 Agent 的 YAML 中配置 `tool_errors`，为失败的工具调用提供原因和处理提示。 [归因配置](#工具错误归因)
 - 在顶层 Agent 的 YAML 中配置 `tool_approval`，让指定工具和 MCP 工具在执行前等待批准。 [审批配置](#工具审批)
 - 在顶层 Agent 的 YAML 中配置 `clarification: true`，允许 Agent 暂停并等待用户澄清。 [澄清与回答](#澄清与回答)
-- 配置了 `cloud_prompt` 且全局启用云端 Prompt 时，直接使用 Nacos 返回的模板文本作为系统提示词。模板变量保持原样，请发布包含完整指令的模板。关闭时使用本地 `system_prompt`。启用云端 Skill 时加载 `cloud_names` 中的已发布包，并与本地 Skill 合并，同名时优先使用云端版本。两个资源类型都可指定 `version` 或 `label`。Nacos 拉取失败会直接报告错误。
+- 云端 Prompt 与 Skill 为预留接口，尚未接入调通。预留行为是：配置了 `cloud_prompt` 且全局启用云端 Prompt 时，直接使用 Nacos 返回的模板文本作为系统提示词。模板变量保持原样，请发布包含完整指令的模板。关闭时使用本地 `system_prompt`。启用云端 Skill 时加载 `cloud_names` 中的已发布包，并与本地 Skill 合并，同名时优先使用云端版本。两个资源类型都可指定 `version` 或 `label`。Nacos 拉取失败会直接报告错误。
 
 运行示例需要执行 `uv sync --extra openai` 并设置 `OPENAI_API_KEY`。在仓库根目录用下面的方式加载和调用 Agent。
 
@@ -245,9 +237,7 @@ tool_output:
 
 在 Agent YAML 中添加 `tool_output` 即启用，使用空映射 `tool_output: {}` 可采用示例中的默认值。直接用 Python 构建 Agent 时，将 `harness.middleware.ToolOutputMiddleware` 放在 `SummarizationMiddleware` 前。
 
-中间件在模型与会话摘要读取历史前裁剪工具结果。它优先保留最近的结果，长文本保留首尾，非文本块会移除。累计预算用完后，较早的结果保留工具调用 ID、状态和已有的 `artifact`，内容置空。裁剪后的消息写回会话状态。
-
-预算以 UTF-8 字节数保守估算文本 token，覆盖工具结果内容，包括并行调用和历史结果。模型的消息封装、工具定义及其他上下文另占预算。裁剪无需额外的模型调用。
+中间件在模型与会话摘要读取历史前裁剪工具结果，优先保留最近的结果，长文本保留首尾，裁剪后的消息写回会话状态，无需额外的模型调用。保留策略与预算估算见 [运行时设计](docs/runtime-design.md#工具结果的会话内裁剪)。
 
 ### 按工具组裁剪历史结果
 
@@ -270,10 +260,10 @@ tool_history:
       action: keep
 ```
 
-- 输入估算包含系统提示、消息和工具定义。超过 `trigger_tokens` 时，优先裁剪预计节省 token 最多的旧批次，只应用能缩短请求的替换。同一次模型回复发起的并行调用算一批。
-- 默认保护最近两批完整结果。即使设置为 `0`，也会等该批结果全部返回且模型已做出下一条回复，才允许裁剪。标记为错误的结果和未列入分组的工具保留原样。每个工具只能出现在一个分组中。
+- 超过 `trigger_tokens` 时按组裁剪较早的批次，同一次模型回复发起的并行调用算一批，默认保护最近 `keep_recent_batches` 批完整结果。 [裁剪算法](docs/runtime-design.md#请求级按工具组裁剪)
+- 标记为错误的结果和未列入分组的工具保留原样。每个工具只能出现在一个分组中。
 - `omit` 用占位文本替换结果正文，`excerpt` 按 UTF-8 字节上限保留长文本的首尾，默认 512 字节，`keep` 保留结果。三种设置都保留工具调用和结果的配对。摘录是机械截取，重要发现可用 `task_notes` 记录。
-- 裁剪只作用于主模型请求。现有 `tool_output` 仍会独立裁剪会话状态，`summary` 仍会在主模型请求组装前按自己的阈值压缩会话。只需要请求级裁剪时，可以单独配置 `tool_history`。
+- 裁剪只作用于主模型请求，与 `tool_output` 的会话内裁剪和 `summary` 压缩相互独立。 [作用范围](docs/runtime-design.md#请求级按工具组裁剪)
 
 ### 调用次数限额
 
@@ -285,19 +275,19 @@ call_limits:
   llm_calls: 12
 ```
 
-在传给 `open_agent` 的顶层 Agent YAML 中设置限额。每个值可单独配置，省略或设为 `null` 表示不限，`0` 禁止该类调用。每次顶层执行都有独立的预算，同一 `thread_id` 的下一轮或从检查点发起的恢复执行也会重新计数。子 Agent 作为委派运行时使用顶层配置。被引用的子 Agent YAML 含有 `call_limits` 时，装配日志会标出文件和字段。
+在传给 `open_agent` 的顶层 Agent YAML 中设置限额。每个值可单独配置，省略或设为 `null` 表示不限，`0` 禁止该类调用。子 Agent 作为委派运行时使用顶层配置。被引用的子 Agent YAML 含有 `call_limits` 时，装配日志会标出文件和字段。预算的扣减与重置规则见 [运行时设计](docs/runtime-design.md#调用预算扣减)。
 
 - `total_calls` 限制工具与 LLM 的合计次数。一次 MCP 工具执行在总数中记一次，同时占用 `tool_calls` 和 `mcp_calls`。
 - `tool_calls` 覆盖 Agent 调度的已注册工具，包括 MCP、Skill 工具和 `delegate`。委派后子 Agent 调度的工具继续消耗同一份预算。`mcp_calls` 按工具所属角色的 `mcp` 和 `mcp_tools` 注册信息计数。
 - `llm_calls` 覆盖 LangChain 模型调用，包括主 Agent、子 Agent、摘要和继承当前 LangChain 回调的工具内模型调用。一次流式响应或本地模型缓存命中各记一次。供应商 SDK 内部的 HTTP 重试、工具直连 SDK、MCP 服务端内部调用需要在各自的客户端或网关层计数。
 
-预算在调用前扣减，已放行的尝试即使失败也占用名额。未注册的工具和被限额拦截的调用不占用名额。工具被拦截时返回带有原 `tool_call_id` 和 `response_metadata.call_limit` 的错误结果。模型被拦截时，本轮以 `harness.limits.CallLimitExceededError` 结束，调用方可读取异常的 `dimension` 和 `limit`。
+工具被拦截时返回带有原 `tool_call_id` 和 `response_metadata.call_limit` 的错误结果。模型被拦截时，本轮以 `harness.limits.CallLimitExceededError` 结束，调用方可读取异常的 `dimension` 和 `limit`。
 
 ### 工具错误归因
 
-在 Agent YAML 中添加 `tool_errors: {}` 即启用。中间件使用工具注册时写入的来源元数据，委派工具在创建时标记为 `subagent`。直接用 Python 构建 Agent 时，可注册 `harness.middleware.ToolErrorMiddleware`，其 `mcp_tools` 参数接收 LangChain 工具的实际名称。
+在 Agent YAML 中添加 `tool_errors: {}` 即启用。直接用 Python 构建 Agent 时，可注册 `harness.middleware.ToolErrorMiddleware`，其 `mcp_tools` 参数接收 LangChain 工具的实际名称。
 
-失败结果保留原工具调用 ID，在正文给出原因和处理提示，在 `response_metadata["tool_error"]` 记录工具、来源、原因和可用的异常类型或子 Agent 名称。原因涵盖未注册工具、参数错误、超时、连接错误、执行异常，以及工具已报告但缺少结构化原因的失败。提示正文只包含归因和处理建议。同步与异步调用都支持，重试由调用方决定。
+失败结果保留原工具调用 ID，在正文给出原因和处理提示。同步与异步调用都支持，重试由调用方决定。`response_metadata` 中的归因字段和覆盖的失败类型见 [运行时设计](docs/runtime-design.md#工具错误归因)。
 
 ### 工具审批
 
@@ -363,7 +353,7 @@ agent = create_agent(model)
 
 ## 云端 Prompt 与 Skill 管理
 
-`deploy/` 提供 Nacos 3.3 的 Docker Compose 部署。可以在 Nacos AI Registry 中管理 Prompt 模板和 Skill 包的版本及发布状态。应用通过 `harness.community.nacosclient.NacosClient` 读取已发布的 Prompt 和 Skill，并将它们用于 LangChain Agent。部署步骤和应用示例见 [Nacos 部署指南](deploy/README.md)。
+`deploy/` 提供 Nacos 3.3 的 Docker Compose 部署，可在 Nacos AI Registry 中管理 Prompt 模板和 Skill 包的版本及发布状态。应用侧读取已发布 Prompt 和 Skill 的接口已预留（`harness.community.nacosclient.NacosClient`），但尚未接入调通，当前请使用本地 `system_prompt` 和 Skill 目录。部署步骤和应用示例见 [Nacos 部署指南](deploy/README.md)。
 
 ## Skill 目录
 
@@ -611,9 +601,7 @@ def send_message(agent, user_id: str, thread_id: str, text: str):
 
 ## Token 预估
 
-在 Agent YAML 中设置 `token_estimation: true` 即可开启。用 Python 创建 Agent 时，导入 `harness.middleware.TokenEstimationMiddleware`，把 `TokenEstimationMiddleware()` 放在修改模型请求的中间件之后。
-
-每轮 Agent 聊天模型调用前，中间件在本地估算系统提示、消息历史和可用工具定义的输入 token 数。消息文本以 LangChain 的每 4 个字符约 1 个 token 为基准，汉字和全角字符按每字符约 1 个 token 估算。图片使用固定估值，实际 token 数取决于模型的分词器。
+在 Agent YAML 中设置 `token_estimation: true` 即可开启。用 Python 创建 Agent 时，导入 `harness.middleware.TokenEstimationMiddleware`，把 `TokenEstimationMiddleware()` 放在修改模型请求的中间件之后。中间件在每轮模型调用前于本地估算输入 token 数，估算规则见 [运行时设计](docs/runtime-design.md#token-预估)。
 
 ```python
 for event in agent.stream(
@@ -652,4 +640,4 @@ print(report.total, report.reported_calls, report.missing_usage_calls)
 - `missing_usage_calls` 统计用量缺失且未识别为本地缓存命中的调用。使用流式模式时，应按模型适配器的配置开启用量上报。要在报错或取消后保存报告，可在包住 `with` 的 `try/finally` 中读取 `usage.report()`。
 - 应用可以将用量记录连同自己的请求 ID 和 `thread_id` 写入持久化存储，按 `call.run_id` 幂等写入，再按会话汇总。同一个会话开启下一轮时创建新的回调。历史消息随新请求发送给模型所产生的输入 token 已计入该次模型调用。
 
-采集依赖 LangChain 聊天模型回调和适配器上报的 `AIMessage.usage_metadata`。工具直接调用供应商 SDK 时，需要由应用在 SDK 调用处采集。本地缓存识别依赖 LangChain 的回放标记。同一缓存项在原调用返回前被重放，且适配器使用供应商消息 ID 并省略 `llm_output` 时，回调可能把原调用也判为缓存命中。用量可映射到现有的 LLM span 字段。 [Tracing Schema](docs/tracing-schema.md#llm-调用)
+采集依赖 LangChain 聊天模型回调和适配器上报的 `AIMessage.usage_metadata`；工具直接调用供应商 SDK 时需要由应用自行采集。缓存识别的边界和 LLM span 字段映射见 [运行时设计](docs/runtime-design.md#token-用量采集)。 [Tracing Schema](docs/tracing-schema.md#llm-调用)
