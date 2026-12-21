@@ -1,6 +1,6 @@
 # 运行时设计决策
 
-本文收录工作台进程与内置中间件的运行时行为和设计决策。功能说明、配置示例和部署步骤见 [README](../README.md)；文档处理的模块与数据设计见 [文档处理代码设计](./document-processing-design.md)，追踪字段见 [追踪与日志字段](./tracing-schema.md)。
+本文收录工作台进程与内置中间件的运行时行为和设计决策。功能说明、配置示例和部署步骤见 [YAML 配置](./configuration.md)与[部署与运维](./deployment.md)；文档处理的模块与数据设计见 [文档处理代码设计](./document-processing-design.md)，追踪字段见 [追踪与日志字段](./tracing-schema.md)。
 
 ## SSE 输出与断连
 
