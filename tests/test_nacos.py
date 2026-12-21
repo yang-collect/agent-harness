@@ -58,6 +58,7 @@ class NacosTests(TestCase):
         self.open = opener.start().return_value.open
 
     def test_loads_published_prompt_and_skill_resources_into_agent(self):
+        # 令牌缓存在客户端实例上:两次资源加载只登录一次。
         self.open.side_effect = [
             login_response(),
             json_response(
@@ -73,7 +74,6 @@ class NacosTests(TestCase):
                     },
                 }
             ),
-            login_response(),
             skill_zip(),
         ]
         prompt = self.client.load_prompt("editor/summary", label="stable")
@@ -102,7 +102,7 @@ class NacosTests(TestCase):
                 context=SkillsContext(skill_registry=registry),
             )
 
-        login, prompt_request, _, skill_request = [
+        login, prompt_request, skill_request = [
             call.args[0] for call in self.open.call_args_list
         ]
         self.assertEqual(urlsplit(login.full_url).path, "/nacos/v3/auth/user/login")

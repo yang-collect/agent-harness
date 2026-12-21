@@ -9,6 +9,8 @@ from http.client import HTTPException
 from pathlib import Path, PurePosixPath
 from shutil import copyfileobj
 from tempfile import TemporaryDirectory
+from threading import Lock
+from time import monotonic
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener
@@ -25,10 +27,21 @@ _SKILL_PATH = "/v3/client/ai/skills"
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _MAX_SKILL_BYTES = 50 * 1024 * 1024
 _MAX_SKILL_ENTRIES = 500
+# 令牌缓存的提前刷新余量与缺省 TTL;服务端拒绝时仍会即时刷新。
+_TOKEN_REFRESH_MARGIN_SECONDS = 60.0
+_DEFAULT_TOKEN_TTL_SECONDS = 3600.0
 
 
 class NacosError(RuntimeError):
     """Nacos 认证或资源加载失败时抛出。"""
+
+
+class NacosHTTPError(NacosError):
+    """Nacos 返回非 2xx 状态码;携带状态码供令牌失效判定。"""
+
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class NacosClient:
@@ -59,18 +72,20 @@ class NacosClient:
         self._password = password
         self._namespace_id = namespace_id
         self._timeout = timeout
+        # 访问令牌缓存:跨资源加载复用登录结果,由 _access_token 维护过期与失效。
+        self._token_lock = Lock()
+        self._token: str | None = None
+        self._token_expires_at = 0.0
 
     def load_prompt(
         self, prompt_key: str, *, version: str | None = None, label: str | None = None
     ) -> str:
         """读取已发布的模板并原样保留其中的变量;未指定版本或标签时取最新。"""
         selector = self._selector(version, label)
-        response = self._request(
+        payload = _json_object(
+            self._authorized_request(_PROMPT_PATH, query={**selector, "promptKey": prompt_key}),
             _PROMPT_PATH,
-            query={**selector, "promptKey": prompt_key},
-            token=self._login(),
         )
-        payload = _json_object(response, _PROMPT_PATH)
         if payload.get("code") != 0:
             raise NacosError("Nacos did not return a published Prompt")
         data = payload.get("data")
@@ -91,7 +106,7 @@ class NacosClient:
             return
 
         # 登录一次,后续各 Skill 的下载复用同一令牌。
-        token = self._login()
+        token = self._access_token()
         with TemporaryDirectory(prefix="harness-nacos-") as temporary:
             directories = []
             for index, name in enumerate(names):
@@ -123,24 +138,58 @@ class NacosClient:
             query["label"] = label
         return query
 
-    def _login(self) -> str:
-        """登录 Nacos 并返回访问令牌。"""
-        response = self._request(
-            _LOGIN_PATH, form={"username": self._username, "password": self._password}
-        )
-        token = _json_object(response, _LOGIN_PATH).get("accessToken")
-        # 令牌要放进 Authorization 头,因此必须是无空白字符的可打印 ASCII。
-        if (
-            not isinstance(token, str)
-            or not token
-            or not token.isascii()
-            or any(
-                not character.isprintable() or character.isspace()
-                for character in token
-            )
-        ):
-            raise NacosError("Nacos login response is missing a valid access token")
-        return token
+    def _access_token(self) -> str:
+        """返回缓存的访问令牌;过期或未登录时重新登录。"""
+        with self._token_lock:
+            if self._token is None or monotonic() >= self._token_expires_at:
+                payload = _json_object(
+                    self._request(
+                        _LOGIN_PATH,
+                        form={"username": self._username, "password": self._password},
+                    ),
+                    _LOGIN_PATH,
+                )
+                token = payload.get("accessToken")
+                # 令牌要放进 Authorization 头,因此必须是无空白字符的可打印 ASCII。
+                if (
+                    not isinstance(token, str)
+                    or not token
+                    or not token.isascii()
+                    or any(
+                        not character.isprintable() or character.isspace()
+                        for character in token
+                    )
+                ):
+                    raise NacosError(
+                        "Nacos login response is missing a valid access token"
+                    )
+                expires_in = payload.get("expiresIn")
+                ttl = (
+                    expires_in
+                    if isinstance(expires_in, (int, float)) and expires_in > 0
+                    else _DEFAULT_TOKEN_TTL_SECONDS
+                )
+                # 到期前提前刷新,避免边界时刻携带即将失效的令牌。
+                self._token = token
+                self._token_expires_at = monotonic() + max(
+                    ttl - _TOKEN_REFRESH_MARGIN_SECONDS, 0.0
+                )
+            return self._token
+
+    def _invalidate_token(self) -> None:
+        with self._token_lock:
+            self._token = None
+            self._token_expires_at = 0.0
+
+    def _authorized_request(self, path: str, *, query: dict[str, str]) -> bytes:
+        """带缓存令牌请求资源;令牌被服务端拒绝时刷新一次重试。"""
+        try:
+            return self._request(path, query=query, token=self._access_token())
+        except NacosHTTPError as error:
+            if error.status_code not in {401, 403}:
+                raise
+            self._invalidate_token()
+        return self._request(path, query=query, token=self._access_token())
 
     def _request(
         self,
@@ -173,7 +222,9 @@ class NacosClient:
                 payload = response.read(_MAX_RESPONSE_BYTES + 1)
         except HTTPError as error:
             error.close()
-            raise NacosError(f"Nacos {path} returned HTTP {error.code}") from None
+            raise NacosHTTPError(
+                f"Nacos {path} returned HTTP {error.code}", error.code
+            ) from None
         except (OSError, HTTPException):
             raise NacosError(f"Could not reach Nacos {path}") from None
         if len(payload) > _MAX_RESPONSE_BYTES:
