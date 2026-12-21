@@ -29,6 +29,7 @@ def _ask_clarification(question: _NonBlankText) -> str:
 
 
 async def _aask_clarification(question: _NonBlankText) -> str:
+    """异步提出澄清问题并返回用户答案，直接复用同步实现。"""
     # interrupt 在同步与异步节点中都能工作,异步入口直接复用同步实现。
     return _ask_clarification(question)
 

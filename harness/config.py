@@ -62,6 +62,7 @@ class ModelConfig(_Settings):
     options: dict[str, JsonValue] = Field(default_factory=dict, repr=False)
 
     def to_llm_config(self) -> LLMConfig:
+        """把模型配置转换为构建聊天模型所需的 LLMConfig。"""
         return LLMConfig(
             protocol=self.protocol,
             model=self.model,
@@ -75,6 +76,7 @@ class ModelConfig(_Settings):
 
     @model_validator(mode="after")
     def validate_connection(self) -> Self:
+        """校验模型连接字段的组合是否合法，复用 LLMConfig 的构造校验。"""
         # 借用 LLMConfig 的构造校验,让非法的连接组合在配置加载期就失败。
         self.to_llm_config()
         return self
@@ -90,6 +92,12 @@ class NacosEndpointConfig(_Settings):
 
     @model_validator(mode="after")
     def validate_endpoint(self) -> Self:
+        """校验启用的 Nacos 端点与 base_url 的合法性。
+
+        enabled 时要求 base_url、username 与 password_env 齐备；base_url
+        必须是不含凭据、查询串与片段的 HTTP(S) URL，凭据由 username 与
+        password_env 单独提供。
+        """
         if self.enabled and not (self.base_url and self.username and self.password_env):
             raise ValueError(
                 "enabled endpoints require base_url, username and password_env"
@@ -133,6 +141,10 @@ class MCPHTTPConfig(_MCPServerConfig):
     @field_validator("url")
     @classmethod
     def validate_url(cls, value: str) -> str:
+        """校验 MCP HTTP 服务地址为合法且不含敏感信息的 HTTP(S) URL。
+
+        拒绝嵌凭据、查询串、片段与空白字符的 URL，端口 0 视为无效。
+        """
         url = urlsplit(value)
         if (
             url.scheme not in {"http", "https"}
@@ -175,6 +187,11 @@ class TelemetryConfig(_Settings):
     @field_validator("endpoint")
     @classmethod
     def validate_endpoint(cls, value: str | None) -> str | None:
+        """校验遥测上报 endpoint 为合法的 HTTP(S) URL。
+
+        None 表示未配置，直接放行；其余拒绝嵌凭据、查询串、片段与空白字符，
+        端口 0 视为无效。
+        """
         if value is None:
             return None
         url = urlsplit(value)
@@ -210,6 +227,7 @@ class _ResourceVersion(_Settings):
 
     @model_validator(mode="after")
     def validate_selector(self) -> Self:
+        """校验资源版本选择：version 与 label 互斥，不可同时指定。"""
         if self.version is not None and self.label is not None:
             raise ValueError("set either version or label")
         return self
@@ -229,6 +247,7 @@ class _SummaryThreshold(_Settings):
     value: PositiveInt
 
     def as_tuple(self) -> tuple[Literal["tokens", "messages"], int]:
+        """返回 (unit, value) 二元组，供 SummarizationMiddleware 直接消费。"""
         return self.unit, self.value
 
 
@@ -243,6 +262,7 @@ class _SummaryConfig(_Settings):
     @field_validator("prompt")
     @classmethod
     def validate_prompt(cls, prompt: str | None) -> str | None:
+        """校验摘要提示词的占位符：必须包含且仅包含 {messages}。"""
         if prompt is not None:
             # 摘要提示词渲染时只会注入 messages 一个变量,
             # 因此占位符必须存在且恰好只有 {messages}。
@@ -259,6 +279,7 @@ class _SummaryConfig(_Settings):
 
     @model_validator(mode="after")
     def validate_thresholds(self) -> Self:
+        """校验摘要阈值：同一单位下 keep 必须小于 trigger。"""
         if (
             self.trigger.unit == self.keep.unit
             and self.keep.value >= self.trigger.value
@@ -282,6 +303,7 @@ class _ToolHistoryGroup(_Settings):
 
     @model_validator(mode="after")
     def validate_excerpt(self) -> Self:
+        """校验 max_excerpt_bytes 只能配置在 action 为 excerpt 的分组上。"""
         if self.max_excerpt_bytes is not None and self.action != "excerpt":
             raise ValueError("max_excerpt_bytes requires action: excerpt")
         return self
@@ -294,6 +316,7 @@ class _ToolHistoryConfig(_Settings):
 
     @model_validator(mode="after")
     def validate_unique_tools(self) -> Self:
+        """校验各分组引用的工具名互不重复，避免同一工具被多种策略处理。"""
         seen = set()
         for group in self.groups.values():
             for tool in group.tools:
@@ -355,6 +378,7 @@ class AgentConfig(_Settings):
 
     @model_validator(mode="after")
     def validate_unique_tools(self) -> Self:
+        """校验 tools 与 mcp_tools 各自没有重复别名，重复项显式报错。"""
         # 两个列表与 tools/mcp_tools 的既有语义保持一致:重复项显式报错,
         # 不静默去重,避免配置笔误被悄悄吞掉。
         for field_name in ("tools", "mcp_tools"):
@@ -372,6 +396,11 @@ class _ConfigLoader(yaml.SafeLoader):
     # YAML 默认允许非字符串键,且会静默用后值覆盖重复键;
     # 这里改为显式报错,避免配置项被悄悄吞掉。
     def construct_mapping(self, node: MappingNode, deep: bool = False) -> dict:
+        """构造映射节点：键必须为字符串，且不允许重复键。
+
+        覆盖 YAML 的默认行为（允许非字符串键、重复键静默用后值覆盖），让
+        配置笔误在加载期显式报错。
+        """
         keys = set()
         for key_node, _ in node.value:
             if (
@@ -390,6 +419,12 @@ class _ConfigLoader(yaml.SafeLoader):
 
 
 def _load_config[Settings: _Settings](path: Path, schema: type[Settings]) -> Settings:
+    """读取 YAML 文件并按给定 schema 校验，各类错误统一收敛为 ConfigError。
+
+    读取与解析阶段的异常（YAML 语法错误、无法读取、递归过深等）保留行号
+    定位后包装；pydantic 校验错误压缩成「字段: 原因」的形式，一次呈现全部
+    问题。
+    """
     # 读取与解析阶段的各类错误统一收敛为 ConfigError,并尽量保留行号定位。
     try:
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=_ConfigLoader)

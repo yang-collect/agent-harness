@@ -38,6 +38,9 @@ _SKILL_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _MAX_MARKDOWN_BYTES = 2 * 1024 * 1024
 _MAX_CHANGE_ENTRIES = 500
+# 保留最近几版快照目录:当前版本之外的历史版本给仍打开旧版注册表的调用方
+# 留出宽限窗口,更早的目录在发布成功后惰性回收,避免磁盘占用随同步次数无界增长。
+_SNAPSHOT_KEEP = 3
 _STATE = Table(
     "current_snapshot",
     MetaData(),
@@ -84,6 +87,10 @@ class CloudSkillsClient:
         token: str | None = None,
         timeout: float = 10.0,
     ) -> None:
+        """校验并保存服务端地址、缓存目录、鉴权 Token 与请求超时。
+
+        base_url 必须是不含凭据、查询串和片段的 HTTP(S) URL。
+        """
         url = urlsplit(base_url)
         if (
             url.scheme not in {"http", "https"}
@@ -148,6 +155,9 @@ class CloudSkillsClient:
             # 按版本冲突处理,交由调用方按新基准重试。
             with _state_engine(root / "state.sqlite3").begin() as connection:
                 connection.execute(CreateTable(_STATE, if_not_exists=True))
+                # SQLAlchemy 默认开启 deferred 事务,首条写语句才取写锁,会让
+                # 「校验基准版本→提交指针」失去原子性;显式 BEGIN IMMEDIATE
+                # 立即取写锁,并发发布方才不会同时通过校验。
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
                 current, _ = _snapshot(connection, root)
                 if current != revision:
@@ -161,6 +171,7 @@ class CloudSkillsClient:
                     .values(id=1, revision=batch.revision, directory=snapshot.name)
                 )
             published = True
+            _cleanup_snapshots(root, snapshot.name)
             return batch.revision
         except SkillSyncError:
             raise
@@ -178,6 +189,7 @@ class CloudSkillsClient:
         return SkillRegistry(directory if directory is not None else ())
 
     def _user_directory(self, user_id: str) -> Path:
+        """校验 user_id 后返回其在本端点下按哈希隔离的缓存目录。"""
         if not isinstance(user_id, str) or not user_id.strip():
             raise SkillSyncError("Cloud Skill sync requires a nonempty user_id")
         # 按端点和用户划分缓存，隔离同一用户在不同服务端的数据。
@@ -185,6 +197,11 @@ class CloudSkillsClient:
         return self._cache_dir / scope
 
     def _cached_snapshot(self, root: Path) -> tuple[int, Path | None]:
+        """读取本地缓存的当前快照，返回 (版本号, 快照目录) 元组。
+
+        状态库文件尚不存在时返回 (0, None)；读取失败包装为
+        SkillSyncError。
+        """
         database = root / "state.sqlite3"
         if not database.is_file():
             return 0, None
@@ -198,6 +215,11 @@ class CloudSkillsClient:
             ) from error
 
     def _fetch(self, user_id: str, revision: int) -> SkillChanges:
+        """从云端拉取指定版本之后的增量变更批次。
+
+        请求可带 Bearer Token 鉴权，禁用重定向并限制响应大小；网络、
+        HTTP、JSON 解析与格式错误统一包装为 SkillSyncError。
+        """
         query = urlencode({"user_id": user_id, "after_revision": revision})
         headers = {"Accept": "application/json"}
         if self._token is not None:
@@ -231,7 +253,26 @@ class CloudSkillsClient:
             ) from error
 
 
+def _cleanup_snapshots(root: Path, current: str) -> None:
+    """发布成功后回收超出保留窗口的旧快照目录;回收失败不影响发布结果。
+
+    按目录 mtime 新者优先保留;并发构建中的新快照目录必然最新,不会被选中。
+    """
+    try:
+        candidates = [
+            path
+            for path in root.glob("snapshot-*")
+            if path.is_dir() and path.name != current
+        ]
+        candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        for path in candidates[_SNAPSHOT_KEEP - 1 :]:
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def _state_engine(database: Path) -> Engine:
+    """为快照状态库创建禁用连接池的 SQLite 引擎，随上下文即开即关。"""
     return create_engine(
         URL.create("sqlite+pysqlite", database=str(database)),
         poolclass=NullPool,

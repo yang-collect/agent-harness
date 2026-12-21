@@ -22,6 +22,12 @@ class LLMConfig:
     provider: str | None = None
 
     def __post_init__(self) -> None:
+        """校验配置字段的取值与相互约束，非法组合抛出 ValueError。
+
+        protocol 与 model 必须非空；api_key 与 api_key_env 互斥且各自
+        非空；timeout 必须为有限正数，max_retries 不得为负；base_url
+        必须是不含凭据、查询串和片段的 HTTP(S) URL。
+        """
         if not self.protocol.strip() or not self.model.strip():
             raise ValueError("protocol and model must be non-empty")
         if self.provider is not None and not self.provider.strip():

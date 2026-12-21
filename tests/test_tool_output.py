@@ -111,6 +111,42 @@ class ToolOutputTests(TestCase):
         plain = ToolOutputMiddleware(max_tokens_per_result=20, max_total_tokens=40)
         self.assertIsNotNone(plain.before_model({"messages": messages}, None))
 
+    def test_structured_list_content_stays_intact_until_truncated(self):
+        class FakeLogger:
+            def __init__(self):
+                self.calls = []
+
+            def emit(self, **kwargs):
+                self.calls.append(kwargs)
+
+        content = [
+            {"type": "text", "text": "MCP facts: " + "A" * 40},
+            {"type": "image", "url": "https://example.com/figure.png"},
+        ]
+        messages = [
+            HumanMessage("Start"),
+            ToolMessage(content, tool_call_id="call-1", name="report"),
+        ]
+        # 未截断:块列表内容原样保留,不拍平、不更新、不发 output_changed 事件。
+        logger = FakeLogger()
+        relaxed = ToolOutputMiddleware(
+            max_tokens_per_result=200, max_total_tokens=400, telemetry_logger=logger
+        )
+        self.assertIsNone(relaxed.before_model({"messages": messages}, None))
+        self.assertEqual(messages[1].content, content)
+        self.assertEqual(logger.calls, [])
+        # 超出单结果限额:才把拍平截断文本写回并发出事件。
+        tight_logger = FakeLogger()
+        tight = ToolOutputMiddleware(
+            max_tokens_per_result=30, max_total_tokens=100, telemetry_logger=tight_logger
+        )
+        updates = tight.before_model({"messages": messages}, None)
+        (updated,) = updates["messages"]
+        self.assertIn("MCP facts", updated.content)
+        self.assertIn("[truncated]", updated.content)
+        (event,) = tight_logger.calls
+        self.assertEqual(event["attributes"]["harness.reason"], "per_result_limit")
+
     def test_parallel_calls_share_budget_and_preserve_every_tool_call_id(self):
         model = RecordingModel(
             responses=[
@@ -138,6 +174,8 @@ class ToolOutputTests(TestCase):
             [f"call-{index}" for index in range(4)],
         )
         self.assertLessEqual(sum(len(message.text.encode()) for message in results), 96)
+        # 预算从最新向前分配:4 个结果按 64/32/0/0 字节分掉总预算 96,
+        # 最旧的 call-0 分文不得被清空,但 4 个 tool_call_id 必须全部保留。
         self.assertEqual(results[0].text, "")
         self.assertTrue(results[-1].text.endswith("conclusion"))
 

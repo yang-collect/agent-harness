@@ -30,6 +30,7 @@ class SkillRegistry:
     """从一组有序目录扫描得到的 Skill 元数据快照。"""
 
     def __init__(self, directories: str | Path | Iterable[str | Path]) -> None:
+        """按顺序扫描给定目录建立 Skill 索引，同名 Skill 以最先发现者为准。"""
         if isinstance(directories, (str, Path)):
             directories = (directories,)
         self._skills: dict[str, _Skill] = {}
@@ -72,6 +73,7 @@ class SkillRegistry:
             raise SkillError(f"{path}: cannot read Skill resource: {error}") from error
 
     def _get(self, name: str) -> _Skill:
+        """按名称取回内部索引条目；名称未知时抛出 SkillError。"""
         try:
             return self._skills[name]
         except KeyError as error:
@@ -97,6 +99,7 @@ def _discover(root: Path) -> Iterable[_Skill]:
 
 
 def _has_skill_file(directory: Path) -> bool:
+    """判断目录中是否存在 SKILL.md，悬空符号链接也算存在。"""
     path = directory / "SKILL.md"
     # 悬空符号链接下 exists() 返回 False，因此还需检查 is_symlink()。
     return path.exists() or path.is_symlink()

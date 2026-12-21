@@ -25,8 +25,19 @@ from harness.mcp import MCPToolError
 type ToolResult = ToolMessage | Command[Any] | list[ToolMessage | Command[Any]]
 
 # 取 LangGraph 参数校验错误模板中 {tool_kwargs} 之前的固定前缀,用于把这类错误
-# 识别为 invalid_arguments。
+# 识别为 invalid_arguments。前缀必须恰好只含 {tool_name} 占位符:后续按
+# tool_name 格式化时若遇到其他占位符,会在错误归因路径上抛 KeyError——
+# 把该假设失败移到导入期,上游模板形状变化时启动即报错而非运行期放大。
 _VALIDATION_PREFIX = TOOL_INVOCATION_ERROR_TEMPLATE.partition("{tool_kwargs}")[0]
+if (
+    "{tool_name}" not in _VALIDATION_PREFIX
+    or "{" in _VALIDATION_PREFIX.replace("{tool_name}", "")
+    or "}" in _VALIDATION_PREFIX.replace("{tool_name}", "")
+):  # pragma: no cover - 仅在上游模板形状变化时触发
+    raise RuntimeError(
+        "TOOL_INVOCATION_ERROR_TEMPLATE prefix has unexpected placeholders; "
+        "update the invalid_arguments matching in tool_errors"
+    )
 # 下列提示会拼进 ToolMessage 内容返回给模型,属于运行时文案,保持英文原文。
 _HINTS = {
     "unknown_tool": "Choose a tool from the available tool list.",
@@ -42,11 +53,25 @@ class ToolErrorMiddleware(AgentMiddleware):
     """把错误归因写入 ToolMessage 的 content 与 response_metadata。"""
 
     def __init__(self, *, only_tools: Iterable[str] | None = None) -> None:
+        """保存需要归因的工具名集合；缺省时覆盖全部工具。"""
         self._only_tools = None if only_tools is None else frozenset(only_tools)
+
+    @staticmethod
+    def _is_control_flow(error: Exception) -> bool:
+        """限额拦截与 interrupt/resume 属于控制流异常,必须原样上抛而非归因。"""
+        return isinstance(
+            error, (CallLimitExceededError, GraphBubbleUp)
+        ) or is_invalid_resume(error)
 
     def wrap_tool_call(
         self, request: ToolCallRequest, handler: Callable[[ToolCallRequest], ToolResult]
     ) -> ToolResult:
+        """同步包装工具调用，把异常与错误结果归因后返回。
+
+        only_tools 未命中的工具直接放行；控制流异常（限额拦截、
+        interrupt/resume）原样上抛，其余异常转成归因后的错误
+        ToolMessage，正常结果经 _attribute_result 标注后返回。
+        """
         if (
             self._only_tools is not None
             and request.tool_call["name"] not in self._only_tools
@@ -55,10 +80,7 @@ class ToolErrorMiddleware(AgentMiddleware):
         try:
             result = handler(request)
         except Exception as error:
-            # 调用限额与 interrupt/resume 属于控制流异常,不是工具失败,必须原样上抛。
-            if isinstance(
-                error, (CallLimitExceededError, GraphBubbleUp)
-            ) or is_invalid_resume(error):
+            if self._is_control_flow(error):
                 raise
             return self._from_exception(request, error)
         return self._attribute_result(request, result)
@@ -68,6 +90,7 @@ class ToolErrorMiddleware(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolResult]],
     ) -> ToolResult:
+        """异步包装工具调用，行为与同步版本 wrap_tool_call 一致。"""
         if (
             self._only_tools is not None
             and request.tool_call["name"] not in self._only_tools
@@ -76,10 +99,7 @@ class ToolErrorMiddleware(AgentMiddleware):
         try:
             result = await handler(request)
         except Exception as error:
-            # 调用限额与 interrupt/resume 属于控制流异常,不是工具失败,必须原样上抛。
-            if isinstance(
-                error, (CallLimitExceededError, GraphBubbleUp)
-            ) or is_invalid_resume(error):
+            if self._is_control_flow(error):
                 raise
             return self._from_exception(request, error)
         return self._attribute_result(request, result)
@@ -87,6 +107,12 @@ class ToolErrorMiddleware(AgentMiddleware):
     def _from_exception(
         self, request: ToolCallRequest, error: Exception
     ) -> ToolMessage:
+        """把工具抛出的异常分类，并构造待归因的错误 ToolMessage。
+
+        依次匹配 MCP 工具错误、LangGraph 参数校验失败、超时与连接
+        错误，其余归为执行错误；返回 status 为 error 的空消息，由
+        _format_error 填充归因与恢复提示。
+        """
         if isinstance(error, MCPToolError):
             kind = error.kind
         elif isinstance(error, ToolInvocationError):
@@ -108,6 +134,11 @@ class ToolErrorMiddleware(AgentMiddleware):
     def _attribute_result(
         self, request: ToolCallRequest, result: ToolResult
     ) -> ToolResult:
+        """给工具结果中的错误消息补上归因，结果结构保持不变。
+
+        结果可能是单个 ToolMessage、Command 或两者的列表，逐一分派
+        给对应的归因方法处理。
+        """
         if isinstance(result, list):
             return [
                 self._attribute_message(request, item)
@@ -122,6 +153,11 @@ class ToolErrorMiddleware(AgentMiddleware):
     def _attribute_command(
         self, request: ToolCallRequest, command: Command[Any]
     ) -> Command[Any]:
+        """归因 Command 更新携带的消息列表，其余情况原样返回。
+
+        update 不是字典或不含消息列表时跳过；所有消息都未被改写时
+        保持原 Command，避免不必要的复制。
+        """
         if not isinstance(command.update, dict):
             return command
         messages = command.update.get("messages")
@@ -144,6 +180,13 @@ class ToolErrorMiddleware(AgentMiddleware):
     def _attribute_message(
         self, request: ToolCallRequest, message: ToolMessage
     ) -> ToolMessage:
+        """给本次调用产生的错误 ToolMessage 写入归因。
+
+        状态非 error 或 tool_call_id 不匹配的消息原样返回；已带有效
+        tool_error 元数据的沿用其 kind 与异常类型，工具不存在归为
+        unknown_tool，命中 LangGraph 参数校验模板前缀归为
+        invalid_arguments，其余归为 reported_failure。
+        """
         # 只归因当前 tool_call 产生的错误消息,不碰其他调用的结果。
         if message.status != "error" or message.tool_call_id != request.tool_call["id"]:
             return message
@@ -179,6 +222,12 @@ class ToolErrorMiddleware(AgentMiddleware):
         kind: str,
         exception_type: str | None = None,
     ) -> ToolMessage:
+        """把归因信息写入消息的 content 与 response_metadata。
+
+        content 改写为 source/kind 标签加恢复提示，派发类工具能匹配到
+        目标子代理时标签附带子代理名；response_metadata 的 tool_error
+        记录工具名、来源、kind 与异常类型等字段。
+        """
         name = request.tool_call["name"]
         tool_metadata = (
             (request.tool.metadata or {}) if request.tool is not None else {}

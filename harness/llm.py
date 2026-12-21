@@ -46,7 +46,9 @@ _PROVIDER_CONNECTION_ALIASES = {
 class ChatModelAdapter(Protocol):
     """根据给定的模型 ID 与已解析的选项构建聊天模型。"""
 
-    def __call__(self, *, model: str, **options: Any) -> BaseChatModel: ...
+    def __call__(self, *, model: str, **options: Any) -> BaseChatModel:
+        """按给定的模型 ID 与已解析的选项构建聊天模型实例。"""
+        ...
 
 
 def create_chat_model(

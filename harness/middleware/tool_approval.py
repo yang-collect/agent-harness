@@ -9,6 +9,7 @@ class ToolApprovalMiddleware(HumanInTheLoopMiddleware):
     """对每次工具调用单独暂停,只接受 approve 或 reject 两种决定。"""
 
     def __init__(self, tool_names: Iterable[str]) -> None:
+        """为指定工具逐一配置人工确认，仅允许 approve 或 reject 两种决定。"""
         super().__init__(
             interrupt_on={
                 name: {"allowed_decisions": ["approve", "reject"]}

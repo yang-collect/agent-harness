@@ -40,6 +40,7 @@ class NacosHTTPError(NacosError):
     """Nacos 返回非 2xx 状态码;携带状态码供令牌失效判定。"""
 
     def __init__(self, message: str, status_code: int) -> None:
+        """记录错误消息与 HTTP 状态码，供令牌失效判定使用。"""
         super().__init__(message)
         self.status_code = status_code
 
@@ -56,6 +57,11 @@ class NacosClient:
         namespace_id: str = "public",
         timeout: float = 10.0,
     ) -> None:
+        """校验并保存 Nacos 连接参数，初始化空的访问令牌缓存。
+
+        base_url 必须是不含凭据、查询串与片段的 HTTP(S) URL，非法时抛出
+        ValueError；令牌在后续资源加载中跨请求复用。
+        """
         url = urlsplit(base_url)
         if (
             url.scheme not in {"http", "https"}
@@ -105,13 +111,13 @@ class NacosClient:
             yield SkillRegistry(())
             return
 
-        # 登录一次,后续各 Skill 的下载复用同一令牌。
-        token = self._access_token()
+        # 各 Skill 的下载复用缓存令牌(_access_token 内部只登录一次),
+        # 并获得令牌被服务端拒绝时失效刷新重试的语义,与 load_prompt 行为一致。
         with TemporaryDirectory(prefix="harness-nacos-") as temporary:
             directories = []
             for index, name in enumerate(names):
-                package = self._request(
-                    _SKILL_PATH, query={**selector, "name": name}, token=token
+                package = self._authorized_request(
+                    _SKILL_PATH, query={**selector, "name": name}
                 )
                 directory = Path(temporary) / str(index)
                 _extract_skill(package, directory, name)
@@ -177,6 +183,7 @@ class NacosClient:
             return self._token
 
     def _invalidate_token(self) -> None:
+        """清空缓存的访问令牌，下一次请求会重新登录。"""
         with self._token_lock:
             self._token = None
             self._token_expires_at = 0.0
