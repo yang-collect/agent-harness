@@ -1,6 +1,7 @@
 """本地 Harness 工作区服务的命令行入口,通过 uvicorn 启动。"""
 
 import argparse
+import logging
 from contextlib import ExitStack, asynccontextmanager
 from functools import partial
 from os import getenv
@@ -9,6 +10,7 @@ from pathlib import Path
 import uvicorn
 
 from harness.config import load_global_config
+from harness.documents.config import effective_config
 from server.app import CONFIG_DIR, DEFAULT_SSE_FLUSH_INTERVAL_MS, create_app
 from server.document_worker import DocumentWorkerConfig, document_worker_process
 
@@ -96,6 +98,21 @@ def main() -> None:
         )
         documents = config.build_pipeline()
         document_worker = partial(document_worker_process, config)
+        if model is None:
+            enrichment = effective_config()
+            # 与 document worker 的运行期门槛一致:questions 增强仅在 index.enabled
+            # 时真正执行;索引关闭时它不会运行,不应计入「已启用但缺模型」的告警名单。
+            enabled = [
+                kind
+                for kind, value in enrichment["enrichment"].items()
+                if value and (kind != "questions" or enrichment["index"]["enabled"])
+            ]
+            if enabled:
+                logging.getLogger(__name__).warning(
+                    "Document enrichment (%s) is enabled but no --document-model is "
+                    "configured; enrichment tasks will be recorded as skipped",
+                    ", ".join(sorted(enabled)),
+                )
     with ExitStack() as resources:
         if documents is not None:
             resources.callback(documents.close)
@@ -111,6 +128,12 @@ def main() -> None:
 
             @asynccontextmanager
             async def document_lifespan(app):
+                """包装应用的 lifespan，在停机时接管文档资源的清理。
+
+                先用 pop_all 把文档管线的关闭回调从外层 ExitStack 移出，交由
+                本 lifespan 退出时执行；Uvicorn 可能在 lifespan 结束后重新发出
+                停机信号，回调移出后不会重复关闭。
+                """
                 # Uvicorn 可能在 lifespan 结束后重新发出停机信号。
                 with resources.pop_all():
                     async with lifespan(app) as state:

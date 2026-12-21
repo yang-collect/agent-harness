@@ -59,6 +59,11 @@ class DocumentWorkerConfig:
     oxr_api_key: str | None = field(default=None, repr=False)
 
     def build_pipeline(self) -> DocumentPipeline:
+        """按配置装配文档处理 pipeline。
+
+        按需启用 tesseract OCR 与模型适配器，配置了 PaddleOCR 或 OXR 地址时追加对应
+        解析器；配置了 oxr_url 但密钥缺失或空白时抛出 PipelineError。
+        """
         ocr = tesseract_ocr(self.ocr_language) if self.ocr_language else None
         adapters = (
             chat_adapters(create_chat_model(self.model), ocr=ocr)
@@ -93,6 +98,11 @@ class DocumentWorkerConfig:
 def _poll_documents(
     pipeline: DocumentPipeline, stopping: Callable[[float], bool]
 ) -> None:
+    """循环处理文档任务，直到父进程通过控制管道请求停止。
+
+    每轮以当前间隔轮询停止信号并调用 run_once() 处理一批任务；数据库不可用时按
+    指数退避拉长间隔并封顶 10 秒，恢复正常后回到基础节奏。
+    """
     delay = _POLL_INTERVAL_SECONDS
     while not stopping(delay):
         try:
@@ -111,11 +121,18 @@ def _poll_documents(
 
 
 def _terminate_worker(signum, _frame) -> None:
+    """SIGTERM 处理器：抛出 SystemExit，让同步适配器有机会回收各自的子进程。"""
     # 让 subprocess.run 等同步适配器结束并回收自己的子进程。
     raise SystemExit(128 + signum)
 
 
 def _run_worker(config: DocumentWorkerConfig, control: Connection) -> None:
+    """文档 worker 子进程的入口。
+
+    POSIX 下建立独立进程组并注册 SIGTERM 处理；构建 pipeline 后先经控制管道报告
+    就绪，再进入任务轮询。启动或运行中的异常按是否已报告就绪，分别记录日志或回传
+    异常类型名，最终以 SystemExit 结束，避免把不可序列化的异常对象传回父进程。
+    """
     ready = False
     with control:
         try:
@@ -138,6 +155,11 @@ def _run_worker(config: DocumentWorkerConfig, control: Connection) -> None:
 
 
 async def _await_ready(process: BaseProcess, control: Connection) -> None:
+    """等待 worker 子进程就绪，失败或超时抛出 RuntimeError。
+
+    在启动时限内轮询控制管道与退出码；就绪标志为假、管道提前关闭、超过时限分别
+    对应启动失败、启动期间退出与启动超时。
+    """
     try:
         async with asyncio.timeout(_STARTUP_TIMEOUT):
             while not control.poll() and process.exitcode is None:
@@ -153,7 +175,9 @@ async def _await_ready(process: BaseProcess, control: Connection) -> None:
 
 
 async def _await_exit(process: BaseProcess, timeout: float) -> bool:
+    """在时限内等待 worker 进程退出，正常退出返回 True，超时返回 False。"""
     def still_running() -> bool:
+        """判断 worker 是否仍在运行；POSIX 下进程对象消亡后还要确认进程组已不存在。"""
         if process.is_alive():
             return True
         if os.name == "posix":
@@ -174,6 +198,11 @@ async def _await_exit(process: BaseProcess, timeout: float) -> bool:
 
 
 def _signal_worker(process: BaseProcess, *, force: bool = False) -> None:
+    """向 worker 发送 SIGTERM，force 为真时改发 SIGKILL。
+
+    POSIX 下优先对整个进程组发信号；组不存在或不可操作时回退到进程对象的
+    terminate/kill。
+    """
     if os.name == "posix":
         try:
             os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
@@ -188,6 +217,12 @@ def _signal_worker(process: BaseProcess, *, force: bool = False) -> None:
 
 @asynccontextmanager
 async def document_worker_process(config: DocumentWorkerConfig) -> AsyncIterator[Event]:
+    """驱动文档 worker 子进程的入口，以异步上下文形式提供停止标记。
+
+    进入时启动子进程并等待就绪，随后由 supervise 在崩溃预算内自动重启，yield 的
+    Event 用于向 HTTP 层通告 worker 已停止。退出时先置位停止标记并等待监督循环
+    结束，再按优雅退出、SIGTERM、SIGKILL 三档超时收尾子进程并回收资源。
+    """
     stopped = Event()
     context = multiprocessing.get_context("spawn")
     process: BaseProcess | None = None
@@ -197,6 +232,11 @@ async def document_worker_process(config: DocumentWorkerConfig) -> AsyncIterator
     shutting_down = False
 
     async def start_worker() -> None:
+        """启动一个 worker 子进程并等待其就绪。
+
+        先登记进程与管道再等待就绪，保证启动失败时仍能对其发信号并回收，
+        避免产生孤儿进程。
+        """
         nonlocal process, parent, started_at
         pipe_parent, pipe_child = context.Pipe()
         # spawn 经内部管道传输配置，子进程的命令行只包含启动器参数。

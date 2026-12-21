@@ -25,6 +25,11 @@ class AttachmentReference(TypedDict):
 
 
 def read_user_message(message: HumanMessage) -> tuple[str, list[AttachmentReference]]:
+    """读取用户消息的正文文本与附件引用。
+
+    优先读工作台记录在 response_metadata 里的字段，缺失时回退消息文本；
+    返回的附件引用列表为空表示消息不带附件。
+    """
     metadata = message.response_metadata
     if attachments := metadata.get("workspace_attachments"):
         return metadata.get("workspace_text", ""), attachments
@@ -32,6 +37,7 @@ def read_user_message(message: HumanMessage) -> tuple[str, list[AttachmentRefere
 
 
 def user_message_title(message: HumanMessage) -> str:
+    """取用户消息的标题：优先用正文，无正文时回退第一个附件的标题。"""
     text, attachments = read_user_message(message)
     return text or (attachments[0]["title"] if attachments else "")
 

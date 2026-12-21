@@ -171,22 +171,6 @@ h1, h2, h3, p, dl, dd, pre { margin: 0; }
 }
 .welcome h1 .icon { width: 32px; height: 32px; color: var(--accent); }
 .welcome p { color: var(--muted); font-size: 15px; }
-.prompts { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; }
-.prompt {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 36px;
-  padding: 5px 11px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: #fff;
-  color: var(--muted);
-  font-size: 12px;
-}
-.prompt:hover:not(:disabled) { background: var(--rail); color: var(--accent); }
-.prompt:disabled { opacity: .58; }
-.prompt .icon { width: 15px; height: 15px; }
 .conversation { padding-top: 26px; padding-bottom: 20px; }
 .message { margin-bottom: 26px; min-width: 0; }
 .message-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; font-size: 13px; font-weight: 650; color: var(--accent); }
