@@ -1,7 +1,6 @@
 """把结构化任务笔记保存在 LangGraph 会话状态中。"""
 
 import json
-from collections.abc import Awaitable, Callable
 from itertools import islice
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
@@ -16,6 +15,8 @@ from langchain.messages import HumanMessage, ToolMessage
 from langchain.tools import ToolException, ToolRuntime, tool
 from langchain_core.tools import InjectedToolCallId
 from langgraph.types import Command
+
+from .hooks import ModelCallHooksMixin
 from pydantic import Field, StringConstraints
 
 from harness._internal.prompts import append_system_prompt
@@ -100,26 +101,14 @@ update_task_notes.handle_validation_error = True
 read_task_notes.handle_validation_error = True
 
 
-class TaskNotesMiddleware(AgentMiddleware[_TaskNotesState, Any, Any]):
+class TaskNotesMiddleware(ModelCallHooksMixin, AgentMiddleware[_TaskNotesState, Any, Any]):
     """保留当前任务的笔记，并在模型请求中提供有长度上限的摘录。"""
 
     state_schema = _TaskNotesState
     tools = (update_task_notes, read_task_notes)
 
-    def wrap_model_call(
-        self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
-    ) -> ModelResponse:
-        return handler(self._with_notes(request))
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        return await handler(self._with_notes(request))
-
     @staticmethod
-    def _with_notes(request: ModelRequest) -> ModelRequest:
+    def _transform(request: ModelRequest) -> ModelRequest:
         system_message = append_system_prompt(request.system_message, _GUIDANCE)
         notes = request.state.get("task_notes", {})
         if not notes:

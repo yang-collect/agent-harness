@@ -353,6 +353,20 @@ class AgentConfig(_Settings):
     skills: _SkillsConfig = Field(default_factory=_SkillsConfig)
     subagents: list[Name] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def validate_unique_tools(self) -> Self:
+        # 两个列表与 tools/mcp_tools 的既有语义保持一致:重复项显式报错,
+        # 不静默去重,避免配置笔误被悄悄吞掉。
+        for field_name in ("tools", "mcp_tools"):
+            seen = set()
+            for name in getattr(self, field_name):
+                if name in seen:
+                    raise ValueError(
+                        f"{field_name}: tool {name!r} appears more than once"
+                    )
+                seen.add(name)
+        return self
+
 
 class _ConfigLoader(yaml.SafeLoader):
     # YAML 默认允许非字符串键,且会静默用后值覆盖重复键;

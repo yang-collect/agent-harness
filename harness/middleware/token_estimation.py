@@ -1,41 +1,31 @@
 """估算 Agent 聊天模型请求的输入规模。"""
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from math import ceil
 from typing import Any
 from unicodedata import east_asian_width
 
-from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
+from langchain.agents.middleware import AgentMiddleware, ModelRequest
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import BaseTool
 
+from .hooks import ModelCallHooksMixin
 
-class TokenEstimationMiddleware(AgentMiddleware):
+# 回答余量:估算只覆盖请求输入,补上模型即将生成的回答开销。
+_RESPONSE_TOKEN_HEADROOM = 3000
+
+
+class TokenEstimationMiddleware(ModelCallHooksMixin, AgentMiddleware):
     """把估算出的输入 Token 数发布到 LangGraph 自定义流。"""
 
-    def wrap_model_call(
-        self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
-    ) -> ModelResponse[Any]:
-        self._emit_estimate(request)
-        return handler(request)
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
-    ) -> ModelResponse[Any]:
-        self._emit_estimate(request)
-        return await handler(request)
-
-    @staticmethod
-    def _emit_estimate(request: ModelRequest[Any]) -> None:
+    def _observe(self, request: ModelRequest[Any]) -> None:
         request.runtime.stream_writer(
             {
                 "type": "token_estimate",
-                "estimated_input_tokens": estimate_request_input(request) + 3000,
+                "estimated_input_tokens": (
+                    estimate_request_input(request) + _RESPONSE_TOKEN_HEADROOM
+                ),
             }
         )
 

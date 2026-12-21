@@ -62,7 +62,7 @@ class AsyncConfigTests(IsolatedAsyncioTestCase):
                     released.set()
 
         with (
-            patch("harness.agents.configured._nacos_client", return_value=Nacos()),
+            patch("harness.agents.resources.nacos_client", return_value=Nacos()),
             self.assertRaisesRegex(RuntimeError, "child resource unavailable"),
         ):
             async with aopen_agent(
@@ -109,7 +109,7 @@ class AsyncConfigTests(IsolatedAsyncioTestCase):
             ):
                 self.fail("The cancelled build must not yield a graph")
 
-        with patch("harness.agents.configured._nacos_client", return_value=Nacos()):
+        with patch("harness.agents.resources.nacos_client", return_value=Nacos()):
             task = asyncio.create_task(build())
             try:
                 await asyncio.wait_for(entered.wait(), 3)
@@ -226,7 +226,10 @@ class ConfigTests(TestCase):
             conflicting_tool = tool(name)(heading.func)
             with (
                 self.subTest(name=name),
-                self.assertRaisesRegex(ConfigError, f"duplicate tool name '{name}'"),
+                self.assertRaisesRegex(
+                    ConfigError,
+                    f"tool name '{name}' is already used by a middleware-reserved tool name",
+                ),
                 open_agent(
                     self.global_file,
                     self.agent_file,

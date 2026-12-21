@@ -19,13 +19,11 @@ from langgraph.types import Checkpointer
 from opentelemetry._logs import Logger
 from opentelemetry.trace import Tracer
 
-from harness.community.nacosclient import NacosClient
 from harness.config import (
     AgentConfig,
     ConfigError,
     GlobalConfig,
     ModelConfig,
-    NacosEndpointConfig,
     load_agent_config,
     load_global_config,
 )
@@ -42,11 +40,13 @@ from harness.middleware import (
     ToolHistoryPolicy,
     ToolOutputMiddleware,
 )
-from harness.skills import SkillError, SkillRegistry
+from harness.skills import SkillRegistry
 from harness.skills.middleware import SkillsContext, SkillsMiddleware
 from harness.tools import calculate, create_docker_run_tool, current_time, string_length
 
+from .execution import AgentGraph
 from .execution import AgentGraph, open_execution
+from .resources import prepare_resources
 from .subagents import SubagentsMiddleware, SubagentSpec
 from .tool_registry import RegisteredTool, ToolRegistration, bind_tools, resolve_tools
 
@@ -68,6 +68,8 @@ class _Definition:
     tools: dict[str, ToolRegistration]
     approval_tool_names: list[str]
     subagents: list[tuple[str, str, "_Definition"]]
+    # 中间件注入的预留工具名;装配自检用它核对实际注入的中间件集合。
+    injected_names: tuple[str, ...] = ()
 
     @property
     def native_mcp_tools(self) -> tuple[MCPToolReference, ...]:
@@ -103,7 +105,7 @@ def open_agent(
         if item.native_mcp_tools:
             raise ConfigError(f"{item.path}: native MCP requires aopen_agent()")
     with ExitStack() as resources:
-        prepared = _prepare_resources(definition, settings, resources)
+        prepared = prepare_resources(definition, settings, resources)
         with _open_graph(
             definition,
             prepared,
@@ -162,7 +164,7 @@ async def aopen_agent(
         sync_resources = ExitStack()
         resources.push_async_callback(_finish_sync_io, sync_resources.close)
         prepared = await _finish_sync_io(
-            _prepare_resources, definition, settings, sync_resources
+            prepare_resources, definition, settings, sync_resources
         )
         with _open_graph(
             definition,
@@ -277,6 +279,32 @@ def _open_graph(
         yield graph
 
 
+def _approval_tool_names(
+    config: AgentConfig,
+    registered: Mapping[str, ToolRegistration],
+    path: Path,
+) -> list[str]:
+    """从注册表派生审批路由所需的工具可见名;别名必须已注册。"""
+    approval = config.tool_approval
+    if approval is None:
+        return []
+    if unknown := sorted(set(approval.tools) - registered.keys()):
+        raise ConfigError(
+            f"{path}: tool_approval.tools: inactive tool aliases {unknown!r}"
+        )
+    names = [registered[alias].name for alias in approval.tools]
+    if approval.mcp:
+        mcp_names = [
+            entry.name for entry in registered.values() if entry.source == "mcp"
+        ]
+        if not mcp_names:
+            raise ConfigError(
+                f"{path}: tool_approval.mcp requires at least one tool in mcp or mcp_tools"
+            )
+        names.extend(mcp_names)
+    return names
+
+
 def _read_agent(
     path: Path,
     settings: GlobalConfig,
@@ -321,23 +349,7 @@ def _read_agent(
     ):
         injected.update(SkillsMiddleware.tool_names)
     registered = resolve_tools(config, settings, agent_tools, path, injected)
-    approval_tool_names = []
-    if config.tool_approval is not None:
-        approval = config.tool_approval
-        if unknown := sorted(set(approval.tools) - registered.keys()):
-            raise ConfigError(
-                f"{path}: tool_approval.tools: inactive tool aliases {unknown!r}"
-            )
-        approval_tool_names = [registered[alias].name for alias in approval.tools]
-        if approval.mcp:
-            mcp_names = [
-                entry.name for entry in registered.values() if entry.source == "mcp"
-            ]
-            if not mcp_names:
-                raise ConfigError(
-                    f"{path}: tool_approval.mcp requires at least one tool in mcp or mcp_tools"
-                )
-            approval_tool_names.extend(mcp_names)
+    approval_tool_names = _approval_tool_names(config, registered, path)
     subagents = []
     # 去重的同时保持配置中的声明顺序。
     for name in dict.fromkeys(config.subagents):
@@ -360,6 +372,7 @@ def _read_agent(
         registered,
         approval_tool_names,
         subagents,
+        tuple(sorted(injected)),
     )
     if ancestors:
         # 处于 Subagent 递归中时,按 Subagent 的更严格约束再校验一次。
@@ -435,15 +448,8 @@ def _build_parts(
     if definition.approval_tool_names:
         middleware.append(ToolApprovalMiddleware(definition.approval_tool_names))
     if enable_call_limits:
-        middleware.append(
-            ToolCallBudgetMiddleware(
-                mcp_tools=(
-                    entry.name
-                    for entry in definition.tools.values()
-                    if entry.source == "mcp"
-                )
-            )
-        )
+        # MCP 判定由中间件按装配期 metadata 现场读取,无需预传名字集合。
+        middleware.append(ToolCallBudgetMiddleware())
     native = definition.native_mcp_tools
     if config.tool_errors is not None or native:
         middleware.append(
@@ -523,85 +529,30 @@ def _build_parts(
         )
     if config.token_estimation:
         middleware.append(TokenEstimationMiddleware())
+    _assert_reserved_tool_names(definition, middleware)
     return model, prompt, middleware
 
 
-def _prepare_resources(
-    definition: _Definition, settings: GlobalConfig, resources: ExitStack
-) -> dict[Path, tuple[str | None, SkillRegistry | None]]:
-    prepared = {}
-    for item in definition.walk():
-        if item.path not in prepared:
-            prepared[item.path] = (
-                _resolve_prompt(item, settings),
-                _skill_registry(item, settings, resources),
-            )
-    return prepared
+def _assert_reserved_tool_names(
+    definition: _Definition, middleware: list[AgentMiddleware]
+) -> None:
+    """装配自检:中间件实际注入的工具名必须都在预留集合内。
 
-
-def _resolve_prompt(definition: _Definition, settings: GlobalConfig) -> str | None:
-    config = definition.config
-    prompt = config.system_prompt
-    # 配置了云端提示词时从 Nacos 拉取;云端能力关闭则要求必须提供本地提示词。
-    if config.cloud_prompt is not None:
-        if settings.cloud.prompt.enabled:
-            source = config.cloud_prompt
-            client = _nacos_client(settings.cloud.prompt)
-            prompt = client.load_prompt(
-                source.key, version=source.version, label=source.label
-            )
-            if not prompt.strip():
+    预留集合(`_read_agent` 的 injected)与装配条件各自维护,漂移会让
+    tool_registry 的同名冲突检测静默失效;这里在装配期显式失败。
+    """
+    reserved = set(definition.injected_names)
+    for item in middleware:
+        for attr in ("tool_names", "tool_name", "tools"):
+            declared = getattr(type(item), attr, None)
+            if declared is None:
+                continue
+            entries = (declared,) if isinstance(declared, str) else tuple(declared)
+            unexpected = {
+                entry if isinstance(entry, str) else entry.name for entry in entries
+            } - reserved
+            if unexpected:
                 raise ConfigError(
-                    f"{definition.path}: cloud_prompt: empty remote template"
+                    f"{definition.path}: middleware {type(item).__name__} injects "
+                    f"tools {sorted(unexpected)!r} outside the reserved names"
                 )
-        elif prompt is None:
-            raise ConfigError(
-                f"{definition.path}: cloud_prompt: set system_prompt when cloud prompts are disabled"
-            )
-    return prompt
-
-
-def _skill_registry(
-    definition: _Definition, settings: GlobalConfig, resources: ExitStack
-) -> SkillRegistry | None:
-    """合并本地与云端(Nacos)的 Skill 注册表;两者都未配置时返回 None。"""
-    config = definition.config.skills
-    remote = settings.cloud.skills
-    registries = []
-    if config.paths:
-        try:
-            local = SkillRegistry(
-                definition.path.parent / Path(path).expanduser()
-                for path in config.paths
-            )
-        except SkillError as error:
-            raise ConfigError(f"{definition.path}: skills.paths: {error}") from error
-        registries.append(local)
-    if remote.enabled and config.cloud_names:
-        client = _nacos_client(remote)
-        cloud = resources.enter_context(
-            client.open_skill_registry(
-                *config.cloud_names, version=config.version, label=config.label
-            )
-        )
-        # 云端注册表置于最前,同名 Skill 优先采用云端版本。
-        registries.insert(0, cloud)
-    return SkillRegistry.merge(*registries) if registries else None
-
-
-def _nacos_client(endpoint: NacosEndpointConfig) -> NacosClient:
-    """按云端配置创建 NacosClient,密码从指定环境变量读取。"""
-    # 配置模型已保证这些字段非空,这里仅作防御性断言。
-    assert endpoint.base_url and endpoint.username and endpoint.password_env
-    password = getenv(endpoint.password_env)
-    if not password or not password.strip():
-        raise ConfigError(
-            f"Nacos credential environment variable {endpoint.password_env!r} is unset or empty"
-        )
-    return NacosClient(
-        endpoint.base_url,
-        username=endpoint.username,
-        password=password,
-        namespace_id=endpoint.namespace_id,
-        timeout=endpoint.timeout,
-    )

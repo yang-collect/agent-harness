@@ -65,7 +65,7 @@ class MCPConfigTests(_ConfigFiles, IsolatedAsyncioTestCase):
             ("mcp: {docs: [search, search]}", "duplicate remote tool"),
             (
                 "tools: [current_time]\nmcp: {docs: [{name: search, alias: current_time}]}",
-                "duplicate tool name",
+                "duplicate tool alias",
             ),
             (
                 "mcp: {docs: [search]}\ntool_approval: {mcp: true}",

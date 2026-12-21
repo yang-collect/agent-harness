@@ -25,8 +25,8 @@ from ._internal import (
     LC_SOURCE_SUMMARIZATION,
     MODEL_NAME_METADATA_KEY,
     MODEL_PROVIDER_METADATA_KEY,
-    SUBAGENT_RUN_METADATA_KEY,
 )
+from ._internal.lineage import DelegationLineage
 
 __all__ = ["ModelTokenUsage", "TokenUsageCallbackHandler", "TokenUsageReport"]
 
@@ -88,7 +88,8 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
         self._lock = Lock()
         self._pending: dict[UUID, _ModelCall] = {}
         self._stream_usage: dict[UUID, UsageMetadata] = {}
-        self._tool_scopes: dict[UUID, str | None] = {}
+        # 委派谱系判定与遥测共享同一实现,避免两处条件各自漂移。
+        self._lineage = DelegationLineage()
         self._calls: dict[UUID, ModelTokenUsage] = {}
 
     def __enter__(self) -> Self:
@@ -109,7 +110,7 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
         )
         with self._lock:
             pending = tuple(self._pending)
-            self._tool_scopes.clear()
+        self._lineage.discard_all()
         for run_id in pending:
             self._finish(run_id, outcome, None)
 
@@ -122,10 +123,7 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
         metadata: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        with self._lock:
-            self._tool_scopes[run_id] = _name(
-                (metadata or {}).get(SUBAGENT_RUN_METADATA_KEY)
-            )
+        self._lineage.tool_started(run_id, metadata)
 
     def on_chain_start(
         self,
@@ -136,21 +134,15 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
         parent_run_id: UUID | None = None,
         metadata: dict[str, Any] | None = None,
         **kwargs: Any,
-    ) -> None:
-        scope = _name((metadata or {}).get(SUBAGENT_RUN_METADATA_KEY))
-        with self._lock:
-            # 被委托的 Agent 会在委托 Tool 的作用域下开启自己的作用域。
-            if (
-                parent_run_id in self._tool_scopes
-                and self._tool_scopes[parent_run_id] == scope
-            ):
-                self._tool_scopes[run_id] = scope
+    ) -> bool:
+        # 被委托的 Agent 会在委托 Tool 的作用域下开启自己的作用域;
+        # 返回值供遥测判定是否为委派链(调用方也可忽略)。
+        return self._lineage.chain_started(run_id, parent_run_id, metadata)
 
-    def _end_tool_scope(self, *args: Any, run_id: UUID, **kwargs: Any) -> None:
-        with self._lock:
-            self._tool_scopes.pop(run_id, None)
+    def _end_lineage_scope(self, *args: Any, run_id: UUID, **kwargs: Any) -> None:
+        self._lineage.finished(run_id)
 
-    on_chain_end = on_chain_error = on_tool_end = on_tool_error = _end_tool_scope
+    on_chain_end = on_chain_error = on_tool_end = on_tool_error = _end_lineage_scope
 
     def on_chat_model_start(
         self,
@@ -169,7 +161,7 @@ class TokenUsageCallbackHandler(BaseCallbackHandler):
                     run_id=run_id,
                     parent_run_id=parent_run_id,
                     agent_name=_name(metadata.get(LC_AGENT_NAME_METADATA_KEY)),
-                    caller="tool" if parent_run_id in self._tool_scopes else "agent",
+                    caller="tool" if self._lineage.owns(parent_run_id) else "agent",
                     purpose=(
                         "summarization"
                         if metadata.get(LC_SOURCE_METADATA_KEY)

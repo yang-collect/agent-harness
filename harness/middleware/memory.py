@@ -10,11 +10,11 @@ from langchain.tools import ToolException, ToolRuntime
 from langchain_core.tools import StructuredTool
 from langgraph.store.base import BaseStore, Item
 
-from harness.skills.middleware import SkillsContext
+from .context import MiddlewareContext
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class MemoryContext(SkillsContext):
+class MemoryContext(MiddlewareContext):
     """应用层提供的用户身份,用于跨线程访问记忆。"""
 
     user_id: str
